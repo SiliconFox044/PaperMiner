@@ -39,6 +39,7 @@
       "perMachine": false
     },
     "win": {
+      "signAndEditExecutable": false,
       "target": [
         "nsis"
       ]

@@ -296,6 +296,8 @@ def delete_paper_vectors(
     """
     resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
     client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
+    if not collection_exists(client, collection_name):
+        return 0
 
     def _delete(key: str):
         client.delete(

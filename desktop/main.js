@@ -1,11 +1,72 @@
 const { app, BrowserWindow, dialog } = require("electron");
 const { spawn } = require("node:child_process");
+const fs = require("node:fs");
 const net = require("node:net");
 const path = require("node:path");
 
 let backendProcess = null;
 let mainWindow = null;
 let splashWindow = null;
+let logPaths = null;
+
+function getLogPaths() {
+  if (logPaths) {
+    return logPaths;
+  }
+
+  const root = process.env.LOCALAPPDATA
+    ? path.join(process.env.LOCALAPPDATA, "PaperMiner")
+    : path.join(app.getPath("userData"), "PaperMiner");
+  const logDir = path.join(root, "logs");
+  fs.mkdirSync(logDir, { recursive: true });
+  logPaths = {
+    logDir,
+    desktop: path.join(logDir, "desktop.log"),
+    backend: path.join(logDir, "backend.log"),
+  };
+  ensureUtf8BomLog(logPaths.desktop);
+  ensureUtf8BomLog(logPaths.backend);
+  return logPaths;
+}
+
+function ensureUtf8BomLog(filePath) {
+  const bom = Buffer.from([0xef, 0xbb, 0xbf]);
+  try {
+    if (!fs.existsSync(filePath)) {
+      fs.writeFileSync(filePath, bom);
+      return;
+    }
+    const existing = fs.readFileSync(filePath);
+    if (existing.length === 0) {
+      fs.writeFileSync(filePath, bom);
+      return;
+    }
+    if (!existing.subarray(0, 3).equals(bom)) {
+      fs.writeFileSync(filePath, Buffer.concat([bom, existing]));
+    }
+  } catch (error) {
+    // Logging should never prevent the app from starting.
+  }
+}
+
+function appendLog(filePath, message) {
+  const line = `[${new Date().toISOString()}] ${message}\n`;
+  fs.appendFile(filePath, line, { encoding: "utf8" }, () => {});
+}
+
+function appendRawLog(filePath, chunk) {
+  fs.appendFile(filePath, chunk, { encoding: "utf8" }, () => {});
+}
+
+function attachBackendLogging(childProcess) {
+  const logs = getLogPaths();
+  childProcess.stdout?.on("data", (chunk) => {
+    appendRawLog(logs.backend, chunk.toString("utf8"));
+  });
+  childProcess.stderr?.on("data", (chunk) => {
+    appendRawLog(logs.backend, chunk.toString("utf8"));
+  });
+}
 
 function showSplash() {
   splashWindow = new BrowserWindow({
@@ -51,11 +112,16 @@ function findAvailablePort(startPort = 47821) {
 }
 
 function getBackendCommand(port) {
+  const logs = getLogPaths();
   const env = {
     ...process.env,
     APP_MODE: "desktop",
     APP_PORT: String(port),
     APP_HOST: "127.0.0.1",
+    APP_LOG_DIR: logs.logDir,
+    PAPERMINER_LOG_DIR: logs.logDir,
+    PYTHONUTF8: "1",
+    PYTHONIOENCODING: "utf-8",
     SERVE_FRONTEND_STATIC: "1",
     APP_FRONTEND_DIST_DIR: app.isPackaged
       ? path.join(process.resourcesPath, "frontend-dist")
@@ -64,7 +130,7 @@ function getBackendCommand(port) {
 
   if (app.isPackaged) {
     return {
-      command: path.join(process.resourcesPath, "backend", "paperminer-backend.exe"),
+      command: path.join(process.resourcesPath, "backend", "paperminer-backend", "paperminer-backend.exe"),
       args: [],
       env,
     };
@@ -125,15 +191,21 @@ function shutdownBackend() {
 async function bootDesktopApp() {
   showSplash();
 
+  const logs = getLogPaths();
+  appendLog(logs.desktop, `PaperMiner desktop booting, packaged=${app.isPackaged}`);
+
   const port = await findAvailablePort();
   const backend = getBackendCommand(port);
+  appendLog(logs.desktop, `Starting backend on 127.0.0.1:${port}: ${backend.command}`);
   backendProcess = spawn(backend.command, backend.args, {
     env: backend.env,
-    stdio: "ignore",
+    stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  attachBackendLogging(backendProcess);
 
   backendProcess.on("exit", (code) => {
+    appendLog(logs.desktop, `Backend exited with code=${code ?? "unknown"}`);
     if (!app.isQuiting) {
       dialog.showErrorBox("PaperMiner 后端已退出", `后台服务异常退出，退出码：${code ?? "unknown"}`);
       app.quit();
@@ -143,11 +215,13 @@ async function bootDesktopApp() {
   const ready = await waitForBackend(port);
   if (!ready) {
     shutdownBackend();
+    appendLog(logs.desktop, "Backend health check timed out");
     dialog.showErrorBox("PaperMiner 启动失败", "后端服务未能在预期时间内完成启动。");
     app.quit();
     return;
   }
 
+  appendLog(logs.desktop, `Backend healthy on 127.0.0.1:${port}`);
   launchMainWindow(port);
 }
 

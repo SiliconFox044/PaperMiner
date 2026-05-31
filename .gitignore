@@ -8,6 +8,7 @@ config/.env.*
 data/
 logs/
 dist/
+build/
 
 
 # ===== Python =====
@@ -27,9 +28,10 @@ frontend/pnpm-lock.yaml
 desktop/node_modules/
 desktop/dist/
 
-# ===== Claude Code 本地状态 =====
+# ===== coding agent 本地状态 =====
 .omc/
 .claude/
+.codex/
 
 # ===== 系统文件 =====
 .DS_Store 

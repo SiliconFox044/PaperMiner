@@ -6,6 +6,8 @@ $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $root "dist\backend"
+$specPath = Join-Path $root "paperminer-backend.spec"
+$workDir = Join-Path $root "build\pyinstaller"
 
 if (Test-Path $distDir) {
   Remove-Item -Recurse -Force $distDir
@@ -14,15 +16,9 @@ if (Test-Path $distDir) {
 & $PythonExe -m PyInstaller `
   --noconfirm `
   --clean `
-  --onedir `
-  --name paperminer-backend `
   --distpath $distDir `
-  --hidden-import uvicorn.logging `
-  --hidden-import uvicorn.loops.auto `
-  --hidden-import uvicorn.protocols.http.auto `
-  --hidden-import uvicorn.protocols.websockets.auto `
-  --hidden-import uvicorn.lifespan.on `
-  desktop_runner.py
+  --workpath $workDir `
+  $specPath
 
 if ($LASTEXITCODE -ne 0) {
   throw "PyInstaller build failed."

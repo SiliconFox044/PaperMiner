@@ -1062,11 +1062,15 @@ async def upload_pdf(file: UploadFile = File(...)):
         paper_id: 预分配的 paper_id
     """
     _ensure_runtime_ready(require_api_keys=True)
+    request_id = _gen_request_id()
+    t0 = perf_counter()
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=422, detail="仅支持 PDF 文件")
 
     try:
         # 写入临时文件
+        _log("1", "/api/upload", request_id, "upload_request_start", "start",
+             elapsed_ms=0, filename=file.filename)
         tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
         tmp_path = tmp.name
         content = await file.read()
@@ -1076,6 +1080,9 @@ async def upload_pdf(file: UploadFile = File(...)):
         # 计算 paper_id（MD5 前8位）
         full_md5 = compute_md5(tmp_path)
         paper_id = full_md5[:8]
+        _log("1", "/api/upload", request_id, "upload_received", "done",
+             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+             filename=file.filename, size_bytes=len(content))
 
         # 持久化源 PDF（独立于流水线，失败重试时使用）
         source_pdf_path = str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
@@ -1160,6 +1167,9 @@ async def upload_pdf(file: UploadFile = File(...)):
                             chunk_count=record.get("chunk_count", 0))
                     return
 
+                _log("1", "/api/upload", request_id, "pipeline_start", "start",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     filename=file.filename)
                 result = process_pdf_pipeline(tmp_path, file.filename, should_abort=should_abort)
 
                 # 检查是否因删除而中止
@@ -1179,8 +1189,8 @@ async def upload_pdf(file: UploadFile = File(...)):
                         if os.path.exists(md5_records_path):
                             with open(md5_records_path, "r", encoding="utf-8") as f:
                                 md5_records = json.load(f)
-                            for full_md5, meta in md5_records.items():
-                                if full_md5.startswith(paper_id):
+                            for recorded_md5, meta in md5_records.items():
+                                if recorded_md5.startswith(paper_id):
                                     chunk_count = int(meta.get("chunk_count", 0) or 0)
                                     break
                     except Exception:
@@ -1202,11 +1212,17 @@ async def upload_pdf(file: UploadFile = File(...)):
                     return
 
                 update_paper_status(paper_id, "completed", chunk_count=chunk_count)
+                _log("1", "/api/upload", request_id, "pipeline_done", "done",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     chunk_count=chunk_count)
                 logger.info(f"[{paper_id}] 处理完成，chunk_count={chunk_count}")
             except PipelineAbortedError as e:
                 logger.info(f"[{paper_id}] 处理中止（PipelineAbortedError）: {e}")
             except BaseException as e:
-                logger.error(f"[PIPELINE] 处理失败 {paper_id}: {e}")
+                logger.exception(f"[PIPELINE] processing failed {paper_id}: {e}")
+                _log("1", "/api/upload", request_id, "pipeline_fail", "fail",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     error_type=type(e).__name__, error_msg=str(e))
                 # failed 回写前同样检查删除状态
                 try:
                     reg = load_registry()
@@ -1229,6 +1245,9 @@ async def upload_pdf(file: UploadFile = File(...)):
         return UploadResponse(status="processing", paper_id=paper_id)
 
     except Exception as e:
+        _log("1", "/api/upload", request_id, "upload_request_fail", "fail",
+             elapsed_ms=(perf_counter() - t0) * 1000,
+             error_type=type(e).__name__, error_msg=str(e))
         logger.exception(f"[/api/upload] 处理异常: {e}")
         raise HTTPException(status_code=500, detail=f"PDF 处理失败: {str(e)}")
 
@@ -1470,7 +1489,11 @@ async def retry_document(paper_id: str):
     3. 重置 registry 状态为 processing，绑定新 task_token
     4. 启动新的异步处理线程（使用持久化的 source.pdf）
     """
+    request_id = _gen_request_id()
+    t0 = perf_counter()
     try:
+        _log("1", "/api/documents/retry", request_id, "retry_request_start", "start",
+             elapsed_ms=0, paper_id=paper_id)
         # ── 状态校验 ─────────────────────────────────────────────────────────
         registry = load_registry()
         papers = registry.get("papers", {})
@@ -1499,12 +1522,20 @@ async def retry_document(paper_id: str):
         cleanup_result = cleanup_for_retry(paper_id)
         if not cleanup_result.get("success"):
             logger.error(f"[{paper_id}] 清理失败: {cleanup_result}")
+            _log("1", "/api/documents/retry", request_id, "retry_cleanup_fail", "fail",
+                 elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                 cleanup_result=cleanup_result)
             raise HTTPException(status_code=500, detail="清理失败，请重试")
+        _log("1", "/api/documents/retry", request_id, "retry_cleanup_done", "done",
+             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+             cleanup_result=cleanup_result)
 
         # ── 绑定新 task_token ────────────────────────────────────────────────
         task_token = str(uuid.uuid4())
         registry = load_registry()
         papers = registry.get("papers", {})
+        papers[paper_id]["status"] = "processing"
+        papers[paper_id]["error_msg"] = None
         papers[paper_id]["task_token"] = task_token
         save_registry(registry)
 
@@ -1532,6 +1563,9 @@ async def retry_document(paper_id: str):
                     except Exception:
                         return False
 
+                _log("1", "/api/documents/retry", request_id, "retry_pipeline_start", "start",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     filename=original_filename)
                 result = process_pdf_pipeline(source_pdf_path, original_filename, should_abort=should_abort)
 
                 if "检测到删除请求" in result:
@@ -1557,11 +1591,17 @@ async def retry_document(paper_id: str):
                     return
 
                 update_paper_status(paper_id, "completed", chunk_count=chunk_count)
+                _log("1", "/api/documents/retry", request_id, "retry_pipeline_done", "done",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     chunk_count=chunk_count)
                 logger.info(f"[{paper_id}] 重试处理完成，chunk_count={chunk_count}")
             except PipelineAbortedError as e:
                 logger.info(f"[{paper_id}] 重试处理中止（PipelineAbortedError）: {e}")
             except BaseException as e:
-                logger.error(f"[PIPELINE] 重试处理失败 {paper_id}: {e}")
+                logger.exception(f"[PIPELINE] retry processing failed {paper_id}: {e}")
+                _log("1", "/api/documents/retry", request_id, "retry_pipeline_fail", "fail",
+                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+                     error_type=type(e).__name__, error_msg=str(e))
                 try:
                     reg = load_registry()
                     p = reg.get("papers", {}).get(paper_id, {})
@@ -1581,6 +1621,9 @@ async def retry_document(paper_id: str):
     except HTTPException:
         raise
     except Exception as e:
+        _log("1", "/api/documents/retry", request_id, "retry_request_fail", "fail",
+             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
+             error_type=type(e).__name__, error_msg=str(e))
         logger.exception(f"[/api/documents/{paper_id}/retry] 重试异常: {e}")
         raise HTTPException(status_code=500, detail=f"重试失败: {str(e)}")
 
