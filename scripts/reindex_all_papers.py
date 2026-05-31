@@ -7,11 +7,10 @@
 import sys
 import json
 from pathlib import Path
-from dotenv import load_dotenv
-load_dotenv(Path(__file__).parent.parent / "Paper_RAG" / "config" / ".env")
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from paperminer_runtime import ensure_runtime_environment
 from langchain_core.documents import Document
 from Paper_RAG.pipeline.vector_store import (
     delete_paper_vectors,
@@ -21,7 +20,8 @@ from Paper_RAG.pipeline.vector_store import (
 )
 from Paper_RAG.registry.paper_registry import load_registry
 
-DATA_DIR = Path(__file__).parent.parent / "data"
+RUNTIME_PATHS = ensure_runtime_environment()
+DATA_DIR = RUNTIME_PATHS.data_dir
 
 
 def reindex_all_papers() -> None:

@@ -2,7 +2,13 @@
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import { PanelLeftClose, PanelLeftOpen, Search, History, Filter } from 'lucide-react';
-import { fetchRetrieve, type RetrievedDocument } from '../api';
+import {
+  fetchOpinionHistory,
+  fetchRetrieve,
+  saveOpinionHistory,
+  type OpinionHistoryItem,
+  type RetrievedDocument,
+} from '../api';
 import {
   Select,
   SelectContent,
@@ -13,15 +19,7 @@ import {
 import { DocumentSelectionModal } from './DocumentSelectionModal';
 
 /** 历史记录快照：包含查询词、结果、分析结论、TopK、时间戳 */
-interface HistoryItem {
-  id: string;
-  query: string;
-  results: RetrievedDocument[];
-  analysis: string | null;
-  analysis_sources: Record<string, unknown>[] | null;
-  topK: number;
-  timestamp: number;
-}
+type HistoryItem = OpinionHistoryItem;
 
 export function OpinionSearch() {
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
@@ -36,9 +34,7 @@ export function OpinionSearch() {
   const [history, setHistory] = useState<HistoryItem[]>([]);
 
   useEffect(() => {
-    const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
-    fetch(`${apiBase}/api/history/opinion`)
-      .then(r => r.json())
+    fetchOpinionHistory()
       .then((data: HistoryItem[]) => {
         setHistory(data);
         if (data.length > 0) setCurrentHistoryId(data[0].id);
@@ -59,12 +55,7 @@ export function OpinionSearch() {
   } | null>(null);
 
   const persistHistory = async (items: HistoryItem[]) => {
-    const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
-    await fetch(`${apiBase}/api/history/opinion`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(items),
-    });
+    await saveOpinionHistory(items);
     setHistory(items);
   };
 

@@ -6,8 +6,10 @@ import os
 from Paper_RAG.pipeline.vector_store import delete_paper_vectors, count_paper_vectors
 from Paper_RAG.registry.md5_records import remove_md5_by_paper_id
 from Paper_RAG.registry.paper_registry import load_registry, save_registry, update_paper_status
+from paperminer_runtime import ensure_runtime_environment
 
 logger = logging.getLogger(__name__)
+RUNTIME_PATHS = ensure_runtime_environment()
 
 
 def cleanup_for_retry(paper_id: str) -> dict:
@@ -54,7 +56,7 @@ def cleanup_for_retry(paper_id: str) -> dict:
 
     # ── Step 2: 删除派生文件，保留 source.pdf ─────────────────────────────────
     try:
-        paper_dir = os.path.join("data", "papers", paper_id)
+        paper_dir = os.path.join(str(RUNTIME_PATHS.papers_dir), paper_id)
         if os.path.exists(paper_dir):
             for filename in os.listdir(paper_dir):
                 if filename != "source.pdf":
@@ -79,7 +81,7 @@ def cleanup_for_retry(paper_id: str) -> dict:
     # ── Step 4: 重置 registry 状态为 processing，清空 error_msg ───────────────
     try:
         registry = load_registry()
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         if paper_id in papers:
             papers[paper_id]["status"] = "processing"
             papers[paper_id]["error_msg"] = None

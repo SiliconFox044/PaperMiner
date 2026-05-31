@@ -1,10 +1,13 @@
 # ===== 安全敏感 =====
 Paper_RAG/config/.env
 Paper_RAG/config/.env.*
+config/.env
+config/.env.*
 
 # ===== 数据目录 =====
 data/
 logs/
+dist/
 
 
 # ===== Python =====
@@ -21,6 +24,8 @@ frontend/node_modules/
 frontend/dist/
 frontend/.vite/
 frontend/pnpm-lock.yaml
+desktop/node_modules/
+desktop/dist/
 
 # ===== Claude Code 本地状态 =====
 .omc/

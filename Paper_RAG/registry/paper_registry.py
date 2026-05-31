@@ -15,18 +15,19 @@ import uuid
 import shutil
 from Paper_RAG.pipeline import vector_store
 from Paper_RAG.registry.md5_records import remove_md5_by_paper_id
+from paperminer_runtime import ensure_runtime_environment
 
 from filelock import FileLock
 
 
 # 注册表文件路径（相对于项目根目录）
 _REGISTRY_FILENAME = "paper_registry.json"
+RUNTIME_PATHS = ensure_runtime_environment()
 
 
 def _registry_path() -> Path:
     """返回 paper_registry.json 的绝对路径。"""
-    # Paper_RAG/registry/paper_registry.py → 项目根目录
-    return Path(__file__).parent.parent.parent / "data" / _REGISTRY_FILENAME
+    return RUNTIME_PATHS.data_dir / _REGISTRY_FILENAME
 
 
 def _lock_path() -> Path:
@@ -142,7 +143,7 @@ def register_paper(registry: dict, pdf_path: str) -> str:
     md5_hash = _compute_md5(pdf_path)
     paper_id = md5_hash[:8]
 
-    papers = registry.get("papers", registry)
+    papers = registry.get("papers", {})
 
     if paper_id in papers:
         existing = papers[paper_id]
@@ -151,7 +152,7 @@ def register_paper(registry: dict, pdf_path: str) -> str:
         # 允许重新注册：适用于状态为 "failed" 或 "processing" 的条目
 
     original_filename = os.path.basename(pdf_path)
-    local_dir = f"data/papers/{paper_id}/"
+    local_dir = str(RUNTIME_PATHS.papers_dir / paper_id)
 
     papers[paper_id] = {
         "paper_id": paper_id,
@@ -181,7 +182,7 @@ def update_status(registry: dict, paper_id: str, status: str, **kwargs) -> None:
     Raises:
         KeyError: 若 paper_id 在注册表中不存在。
     """
-    papers = registry.get("papers", registry)
+    papers = registry.get("papers", {})
     if paper_id not in papers:
         raise KeyError(f"paper_id '{paper_id}' not found in registry")
 
@@ -212,7 +213,7 @@ def update_paper_status(
         error_msg: 可选，要记录的错误信息。
     """
     registry = load_registry()
-    papers = registry.get("papers", registry)
+    papers = registry.get("papers", {})
     if paper_id not in papers:
         # 条目已被删除 —— 静默跳过
         return
@@ -235,7 +236,7 @@ def delete_paper(registry: dict, paper_id: str) -> None:
     Raises:
         KeyError: 若 paper_id 在注册表中不存在。
     """
-    papers = registry.get("papers", registry)
+    papers = registry.get("papers", {})
     if paper_id not in papers:
         raise KeyError(f"paper_id '{paper_id}' not found in registry")
 
@@ -454,7 +455,7 @@ def _iso_now() -> str:
 # ── 论文删除 ────────────────────────────────────────────────────────────────
 
 
-DATA_DIR = Path(__file__).parent.parent.parent / "data"
+DATA_DIR = RUNTIME_PATHS.data_dir
 
 
 def delete_single_paper(paper_id: str, registry: dict) -> dict:
@@ -475,7 +476,7 @@ def delete_single_paper(paper_id: str, registry: dict) -> dict:
         detail:          str（人类可读的操作摘要）
     """
     # ── 步骤 1：查询 registry ──────────────────────────────────────────
-    papers = registry.get("papers", registry)
+    papers = registry.get("papers", {})
     info = papers.get(paper_id)
     if info is None:
         return {

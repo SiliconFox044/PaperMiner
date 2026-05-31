@@ -11,6 +11,7 @@ import json
 import logging
 import sys
 import os
+import socket
 import shutil
 import tempfile
 import threading
@@ -25,17 +26,27 @@ os.environ['NO_PROXY'] = '*'
 # ── 路径初始化（必须优先）─────────────────────────────────────────────────────
 sys.path.insert(0, os.path.dirname(__file__))
 
-# ── 环境变量（加载 Paper_RAG/.env）────────────────────────────────────────────
-from dotenv import load_dotenv
-load_dotenv(os.path.join(os.path.dirname(__file__), "Paper_RAG", "config", ".env"))
+from paperminer_runtime import (
+    APP_VERSION,
+    ensure_runtime_environment,
+    get_api_key_status,
+    get_migration_status,
+    import_legacy_state,
+    is_configuration_complete,
+)
+
+RUNTIME_PATHS = ensure_runtime_environment()
 
 # ── FastAPI 框架────────────────────────────────────────────────────────────────
-from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Body
+from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+import requests
 
 # ── Paper_RAG 核心模块导入───────────────────────────────────────────────────────
-from Paper_RAG.core.main import answer_question, get_retriever, COLLECTION_NAME, DATA_DIR
+from Paper_RAG.core.main import answer_question, get_retriever, COLLECTION_NAME
 from Paper_RAG.registry.paper_registry import (
     load_registry,
     save_registry,
@@ -55,7 +66,7 @@ from Paper_RAG.pipeline.embedding import embed_documents_batch, compute_md5
 from Paper_RAG.utils.progress import progress_log
 
 # ── 项目路径常量────────────────────────────────────────────────────────────────
-DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "data"))
+DATA_DIR = str(RUNTIME_PATHS.data_dir)
 
 # ── 日志配置────────────────────────────────────────────────────────────────────
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -118,18 +129,19 @@ def _exc_summary(e: Exception, max_len: int = 80) -> str:
     return msg[:max_len] if len(msg) > max_len else msg
 
 # ── FastAPI 应用初始化──────────────────────────────────────────────────────────
-app = FastAPI(title="LegalRAG API")
+app = FastAPI(title="PaperMiner API")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if RUNTIME_PATHS.mode == "development":
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 # ── 启动指纹日志 ────────────────────────────────────────────────────────────────
@@ -167,7 +179,7 @@ async def _boot_log():
 
 
 # ── 检索历史持久化 ───────────────────────────────────────────────────────────────
-HISTORY_DIR = Path("data/history")
+HISTORY_DIR = RUNTIME_PATHS.history_dir
 HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -340,6 +352,58 @@ class DeleteDocumentResponse(BaseModel):
     local_deleted: bool | None = None
 
 
+class BootstrapDirectories(BaseModel):
+    root: str
+    data: str
+    config: str
+    logs: str
+    frontend_dist: str
+
+
+class SettingsProviderStatus(BaseModel):
+    env_name: str
+    configured: bool
+    masked: str | None = None
+
+
+class BootstrapResponse(BaseModel):
+    version: str
+    mode: str
+    configuration_complete: bool
+    frontend_ready: bool
+    migration: dict
+    settings_status: dict[str, SettingsProviderStatus]
+    directories: BootstrapDirectories
+
+
+class SaveApiKeysRequest(BaseModel):
+    deepseek: str | None = None
+    zhipu: str | None = None
+    siliconflow: str | None = None
+    mineru: str | None = None
+
+
+class ValidateApiKeysRequest(BaseModel):
+    deepseek: str | None = None
+    zhipu: str | None = None
+    siliconflow: str | None = None
+    mineru: str | None = None
+
+
+class ValidateProviderResult(BaseModel):
+    configured: bool
+    valid: bool | None = None
+    message: str
+
+
+class ValidateApiKeysResponse(BaseModel):
+    results: dict[str, ValidateProviderResult]
+
+
+class MigrateLegacyRequest(BaseModel):
+    overwrite: bool = False
+
+
 # ── 辅助函数─────────────────────────────────────────────────────────────────────
 
 def _doc_to_result_item(doc) -> RetrieveResultItem:
@@ -360,12 +424,222 @@ def _doc_to_result_item(doc) -> RetrieveResultItem:
     )
 
 
+def _frontend_ready() -> bool:
+    return (RUNTIME_PATHS.frontend_dist_dir / "index.html").exists()
+
+
+def _bootstrap_payload() -> BootstrapResponse:
+    settings_status = {
+        provider: SettingsProviderStatus(**details)
+        for provider, details in get_api_key_status().items()
+    }
+    return BootstrapResponse(
+        version=APP_VERSION,
+        mode=RUNTIME_PATHS.mode,
+        configuration_complete=is_configuration_complete(),
+        frontend_ready=_frontend_ready(),
+        migration=get_migration_status(RUNTIME_PATHS),
+        settings_status=settings_status,
+        directories=BootstrapDirectories(
+            root=str(RUNTIME_PATHS.root_dir),
+            data=str(RUNTIME_PATHS.data_dir),
+            config=str(RUNTIME_PATHS.config_dir),
+            logs=str(RUNTIME_PATHS.log_dir),
+            frontend_dist=str(RUNTIME_PATHS.frontend_dist_dir),
+        ),
+    )
+
+
+def _ensure_runtime_ready(require_api_keys: bool = False) -> None:
+    ensure_runtime_environment()
+    if require_api_keys and not is_configuration_complete():
+        raise HTTPException(
+            status_code=409,
+            detail="请先在设置页完成 API Key 配置后再使用该功能。",
+        )
+
+
+def _write_env_file(values: dict[str, str | None]) -> None:
+    env_map = {
+        "deepseek": "DEEPSEEK_API_KEY",
+        "zhipu": "ZHIPU_API_KEY",
+        "siliconflow": "SILICONFLOW_API_KEY",
+        "mineru": "MINERU_API_KEY",
+    }
+    existing: dict[str, str] = {}
+    if RUNTIME_PATHS.env_path.exists():
+        for line in RUNTIME_PATHS.env_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, value = line.split("=", 1)
+                existing[key.strip()] = value
+
+    for field_name, env_name in env_map.items():
+        raw_value = values.get(field_name)
+        if raw_value is None:
+            continue
+        value = raw_value.strip()
+        if value:
+            existing[env_name] = value
+            os.environ[env_name] = value
+
+    lines = [f"{key}={value}" for key, value in sorted(existing.items())]
+    RUNTIME_PATHS.env_path.parent.mkdir(parents=True, exist_ok=True)
+    RUNTIME_PATHS.env_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+
+def _validate_deepseek(api_key: str) -> ValidateProviderResult:
+    response = requests.get(
+        "https://api.deepseek.com/models",
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=(10, 20),
+    )
+    if response.ok:
+        return ValidateProviderResult(configured=True, valid=True, message="DeepSeek API 可用")
+    return ValidateProviderResult(
+        configured=True,
+        valid=False,
+        message=f"DeepSeek 校验失败（HTTP {response.status_code}）",
+    )
+
+
+def _validate_zhipu(api_key: str) -> ValidateProviderResult:
+    response = requests.post(
+        "https://open.bigmodel.cn/api/paas/v4/embeddings",
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        json={"model": "embedding-3", "input": "PaperMiner connectivity test"},
+        timeout=(10, 30),
+    )
+    if response.ok:
+        return ValidateProviderResult(configured=True, valid=True, message="智谱 Embedding API 可用")
+    return ValidateProviderResult(
+        configured=True,
+        valid=False,
+        message=f"智谱校验失败（HTTP {response.status_code}）",
+    )
+
+
+def _validate_siliconflow(api_key: str) -> ValidateProviderResult:
+    response = requests.get(
+        "https://api.siliconflow.cn/v1/models",
+        headers={"Authorization": f"Bearer {api_key}"},
+        timeout=(10, 20),
+    )
+    if response.ok:
+        return ValidateProviderResult(configured=True, valid=True, message="SiliconFlow API 可用")
+    return ValidateProviderResult(
+        configured=True,
+        valid=False,
+        message=f"SiliconFlow 校验失败（HTTP {response.status_code}）",
+    )
+
+
+def _validate_mineru(api_key: str) -> ValidateProviderResult:
+    if not api_key.strip():
+        return ValidateProviderResult(configured=False, valid=None, message="未配置 MinerU API Key")
+    return ValidateProviderResult(
+        configured=True,
+        valid=None,
+        message="MinerU 已保存。首版未做在线预检，将在首次解析 PDF 时实际验证。",
+    )
+
+
+def _run_api_key_validation(values: ValidateApiKeysRequest) -> ValidateApiKeysResponse:
+    raw = values.model_dump()
+    defaults = {
+        "deepseek": os.getenv("DEEPSEEK_API_KEY", ""),
+        "zhipu": os.getenv("ZHIPU_API_KEY", ""),
+        "siliconflow": os.getenv("SILICONFLOW_API_KEY", ""),
+        "mineru": os.getenv("MINERU_API_KEY", ""),
+    }
+    merged = {key: (raw.get(key) if raw.get(key) is not None else defaults[key]) for key in defaults}
+
+    validators = {
+        "deepseek": _validate_deepseek,
+        "zhipu": _validate_zhipu,
+        "siliconflow": _validate_siliconflow,
+        "mineru": _validate_mineru,
+    }
+
+    results: dict[str, ValidateProviderResult] = {}
+    for provider, validator in validators.items():
+        candidate = (merged.get(provider) or "").strip()
+        if not candidate:
+            results[provider] = ValidateProviderResult(
+                configured=False,
+                valid=False,
+                message="未配置",
+            )
+            continue
+        try:
+            results[provider] = validator(candidate)
+        except requests.RequestException as exc:
+            results[provider] = ValidateProviderResult(
+                configured=True,
+                valid=False,
+                message=f"联网校验失败：{type(exc).__name__}",
+            )
+        except Exception as exc:
+            results[provider] = ValidateProviderResult(
+                configured=True,
+                valid=False,
+                message=f"校验异常：{type(exc).__name__}",
+            )
+
+    return ValidateApiKeysResponse(results=results)
+
+
 # ── 接口实现────────────────────────────────────────────────────────────────────
 
 @app.get("/api/health", response_model=HealthResponse)
 async def health_check():
     """健康检查，确认服务在线。"""
     return HealthResponse(status="ok")
+
+
+@app.get("/api/app/bootstrap", response_model=BootstrapResponse)
+async def app_bootstrap():
+    """返回桌面端首启所需的运行时信息。"""
+    return _bootstrap_payload()
+
+
+@app.post("/api/app/migrate")
+async def migrate_legacy_state(request: MigrateLegacyRequest):
+    """将仓库旧版 data/.env 导入到桌面运行目录。"""
+    result = import_legacy_state(RUNTIME_PATHS, overwrite=request.overwrite)
+    return {
+        **result,
+        "migration": get_migration_status(RUNTIME_PATHS),
+        "configuration_complete": is_configuration_complete(),
+    }
+
+
+@app.get("/api/settings/status")
+async def settings_status():
+    """返回当前 API Key 配置状态。"""
+    return {
+        "configuration_complete": is_configuration_complete(),
+        "providers": get_api_key_status(),
+        "env_path": str(RUNTIME_PATHS.env_path),
+    }
+
+
+@app.post("/api/settings/api-keys")
+async def save_api_keys(request: SaveApiKeysRequest):
+    """保存本地 API Key 配置。"""
+    _write_env_file(request.model_dump())
+    ensure_runtime_environment()
+    return {
+        "ok": True,
+        "configuration_complete": is_configuration_complete(),
+        "providers": get_api_key_status(),
+        "env_path": str(RUNTIME_PATHS.env_path),
+    }
+
+
+@app.post("/api/settings/validate", response_model=ValidateApiKeysResponse)
+async def validate_api_keys(request: ValidateApiKeysRequest):
+    """对当前或提交的 API Key 进行在线连通性校验。"""
+    return _run_api_key_validation(request)
 
 
 @app.post("/api/retrieve", response_model=RetrieveResponse)
@@ -381,6 +655,7 @@ async def retrieve(request: RetrieveRequest):
         analysis: LLM 对观点与片段关系的分析结论（opinion 模式）
         analysis_sources: LLM 引用的证据片段列表
     """
+    _ensure_runtime_ready(require_api_keys=True)
     if not request.query.strip():
         raise HTTPException(status_code=422, detail="query 不能为空")
 
@@ -558,6 +833,7 @@ async def answer(request: AnswerRequest):
         answer: 分析文本
         sources: 参考文档片段列表
     """
+    _ensure_runtime_ready(require_api_keys=True)
     if not request.question.strip():
         raise HTTPException(status_code=422, detail="question 不能为空")
 
@@ -725,7 +1001,7 @@ async def list_documents():
         folders = get_folder_tree()
 
         documents = []
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         for paper_id, info in papers.items():
             if info.get("status") in ("deleted",):
                 continue
@@ -785,6 +1061,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         status: "processing"
         paper_id: 预分配的 paper_id
     """
+    _ensure_runtime_ready(require_api_keys=True)
     if not file.filename.lower().endswith(".pdf"):
         raise HTTPException(status_code=422, detail="仅支持 PDF 文件")
 
@@ -801,7 +1078,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         paper_id = full_md5[:8]
 
         # 持久化源 PDF（独立于流水线，失败重试时使用）
-        source_pdf_path = os.path.join("data", "papers", paper_id, "source.pdf")
+        source_pdf_path = str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
         os.makedirs(os.path.dirname(source_pdf_path), exist_ok=True)
         shutil.copy2(tmp_path, source_pdf_path)
 
@@ -809,7 +1086,7 @@ async def upload_pdf(file: UploadFile = File(...)):
         from Paper_RAG.registry.paper_registry import load_registry, save_registry, update_paper_status
         from Paper_RAG.registry.md5_records import load_md5_records
         registry = load_registry()
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         existing = papers.get(paper_id)
 
         # 1. completed → 直接返回，不覆盖任何元数据
@@ -836,7 +1113,7 @@ async def upload_pdf(file: UploadFile = File(...)):
             "paper_id": paper_id,
             "original_filename": file.filename,
             "pdf_path": source_pdf_path,
-            "local_dir": f"data/papers/{paper_id}/",
+            "local_dir": str(RUNTIME_PATHS.papers_dir / paper_id),
             "status": "processing",
             "chunk_count": 0,
             "registered_at": __import__("datetime").datetime.utcnow().isoformat(),
@@ -860,7 +1137,7 @@ async def upload_pdf(file: UploadFile = File(...)):
                 def should_abort():
                     try:
                         reg = load_registry()
-                        papers = reg.get("papers", reg)
+                        papers = reg.get("papers", {})
                         if paper_id not in papers:
                             logger.info(f"[{paper_id}] abort: 记录已不存在")
                             return True
@@ -877,7 +1154,7 @@ async def upload_pdf(file: UploadFile = File(...)):
                 if full_md5 in md5_records:
                     logger.info(f"[{paper_id}] pipeline 启动时检测到 md5 已存在，跳过处理")
                     reg = load_registry()
-                    if paper_id in reg.get("papers", reg):
+                    if paper_id in reg.get("papers", {}):
                         record = md5_records[full_md5]
                         update_paper_status(paper_id, "completed",
                             chunk_count=record.get("chunk_count", 0))
@@ -914,7 +1191,7 @@ async def upload_pdf(file: UploadFile = File(...)):
                 # 双重检查：回写 completed 前再次确认未被删除
                 try:
                     reg = load_registry()
-                    papers = reg.get("papers", reg)
+                    papers = reg.get("papers", {})
                     if paper_id not in papers:
                         logger.info(f"[{paper_id}] completed 回写跳过：记录已不存在")
                         return
@@ -933,7 +1210,7 @@ async def upload_pdf(file: UploadFile = File(...)):
                 # failed 回写前同样检查删除状态
                 try:
                     reg = load_registry()
-                    papers = reg.get("papers", reg)
+                    papers = reg.get("papers", {})
                     if paper_id not in papers:
                         logger.info(f"[{paper_id}] failed 回写跳过：记录已不存在")
                         return
@@ -1091,7 +1368,7 @@ async def api_delete_documents_batch(request: BatchDeleteRequest):
     for paper_id in request.paper_ids:
         try:
             registry = load_registry()
-            papers = registry.get("papers", registry)
+            papers = registry.get("papers", {})
             if paper_id not in papers:
                 failed.append({"paper_id": paper_id, "reason": "not found"})
                 continue
@@ -1101,7 +1378,7 @@ async def api_delete_documents_batch(request: BatchDeleteRequest):
                 save_registry(registry)
             result = delete_single_paper(paper_id, registry)
             if result["status"] == "completed":
-                if paper_id in registry.get("papers", registry):
+                if paper_id in registry.get("papers", {}):
                     del registry["papers"][paper_id]
                     save_registry(registry)
                 deleted.append(paper_id)
@@ -1126,7 +1403,7 @@ async def api_delete_document(paper_id: str):
         registry = load_registry()
 
         # 检查 paper 是否存在
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         if paper_id not in papers:
             raise HTTPException(
                 status_code=404,
@@ -1144,7 +1421,7 @@ async def api_delete_document(paper_id: str):
 
         # 仅在 completed 时才从 registry 硬删除
         if result["status"] == "completed":
-            if paper_id in registry.get("papers", registry):
+            if paper_id in registry.get("papers", {}):
                 del registry["papers"][paper_id]
                 save_registry(registry)
             return DeleteDocumentResponse(
@@ -1196,7 +1473,7 @@ async def retry_document(paper_id: str):
     try:
         # ── 状态校验 ─────────────────────────────────────────────────────────
         registry = load_registry()
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         if paper_id not in papers:
             raise HTTPException(status_code=404, detail=f"文档 {paper_id} 不存在")
 
@@ -1208,7 +1485,7 @@ async def retry_document(paper_id: str):
             )
 
         # ── 持久化 PDF 路径校验 ───────────────────────────────────────────────
-        source_pdf_path = os.path.join("data", "papers", paper_id, "source.pdf")
+        source_pdf_path = str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
         if not os.path.exists(source_pdf_path):
             raise HTTPException(
                 status_code=400,
@@ -1227,7 +1504,7 @@ async def retry_document(paper_id: str):
         # ── 绑定新 task_token ────────────────────────────────────────────────
         task_token = str(uuid.uuid4())
         registry = load_registry()
-        papers = registry.get("papers", registry)
+        papers = registry.get("papers", {})
         papers[paper_id]["task_token"] = task_token
         save_registry(registry)
 
@@ -1244,7 +1521,7 @@ async def retry_document(paper_id: str):
                 def should_abort():
                     try:
                         reg = load_registry()
-                        p = reg.get("papers", reg).get(paper_id, {})
+                        p = reg.get("papers", {}).get(paper_id, {})
                         if p.get("task_token") != task_token:
                             logger.info(f"[{paper_id}] abort: task_token 不匹配（{task_token} != {p.get('task_token')}）")
                             return True
@@ -1266,8 +1543,8 @@ async def retry_document(paper_id: str):
 
                 try:
                     reg = load_registry()
-                    p = reg.get("papers", reg).get(paper_id, {})
-                    if paper_id not in reg.get("papers", reg):
+                    p = reg.get("papers", {}).get(paper_id, {})
+                    if paper_id not in reg.get("papers", {}):
                         logger.info(f"[{paper_id}] completed 回写跳过：记录已不存在")
                         return
                     if p.get("task_token") != task_token:
@@ -1287,8 +1564,8 @@ async def retry_document(paper_id: str):
                 logger.error(f"[PIPELINE] 重试处理失败 {paper_id}: {e}")
                 try:
                     reg = load_registry()
-                    p = reg.get("papers", reg).get(paper_id, {})
-                    if paper_id not in reg.get("papers", reg):
+                    p = reg.get("papers", {}).get(paper_id, {})
+                    if paper_id not in reg.get("papers", {}):
                         return
                     if p.get("task_token") != task_token:
                         return
@@ -1308,14 +1585,43 @@ async def retry_document(paper_id: str):
         raise HTTPException(status_code=500, detail=f"重试失败: {str(e)}")
 
 
+def _register_static_frontend() -> None:
+    if not _frontend_ready():
+        return
+    if getattr(app.state, "static_frontend_registered", False):
+        return
+
+    dist_dir = RUNTIME_PATHS.frontend_dist_dir
+    assets_dir = dist_dir / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=assets_dir), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    async def serve_index():
+        return FileResponse(dist_dir / "index.html")
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str, request: Request):
+        if full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="Not Found")
+        candidate = dist_dir / full_path
+        if candidate.exists() and candidate.is_file():
+            return FileResponse(candidate)
+        return FileResponse(dist_dir / "index.html")
+
+    app.state.static_frontend_registered = True
+
+
+if os.getenv("SERVE_FRONTEND_STATIC", "0") == "1" or RUNTIME_PATHS.mode != "development":
+    _register_static_frontend()
+
+
+def create_app() -> FastAPI:
+    return app
+
+
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(
-        "server:app",
-        host="0.0.0.0",
-        port=8000,
-        reload=True,
-        reload_dirs=["Paper_RAG", "."],
-        reload_excludes=["data/*", "*.json", "*.log"],
-    )
+    from dev_runner import main
+
+    main()
 

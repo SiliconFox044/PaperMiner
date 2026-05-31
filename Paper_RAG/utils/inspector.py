@@ -13,9 +13,12 @@ import logging
 from datetime import datetime
 from typing import Any, List, Dict
 
+from paperminer_runtime import ensure_runtime_environment
+
 # 确保日志目录存在
-LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "logs")
-CHECKPOINT_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "checkpoints")
+RUNTIME_PATHS = ensure_runtime_environment()
+LOG_DIR = str(RUNTIME_PATHS.log_dir)
+CHECKPOINT_DIR = str(RUNTIME_PATHS.checkpoints_dir)
 
 os.makedirs(LOG_DIR, exist_ok=True)
 os.makedirs(CHECKPOINT_DIR, exist_ok=True)

@@ -4,14 +4,15 @@
 3. 基于 MD5 的文档去重
 """
 
-from dotenv import load_dotenv
 import os
 import json
 import threading
 import queue
 from pathlib import Path
 
-load_dotenv(os.path.join(os.path.dirname(__file__), '..', 'config', '.env'))
+from paperminer_runtime import ensure_runtime_environment
+
+RUNTIME_PATHS = ensure_runtime_environment()
 
 from Paper_RAG.pipeline.pdf_parser import parse_pdf
 from Paper_RAG.pipeline.text_cleaner import clean_markdown
@@ -29,7 +30,7 @@ from Paper_RAG.utils.inspector import (
 
 
 # 路径配置
-DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', 'data'))
+DATA_DIR = str(RUNTIME_PATHS.data_dir)
 
 # 懒加载单例：第一次调用时初始化，之后复用
 _searcher = None
@@ -202,4 +203,4 @@ def _main():
 
 
 if __name__ == "__main__":
-    main()
+    _main()

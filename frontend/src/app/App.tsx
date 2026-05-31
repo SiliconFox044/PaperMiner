@@ -5,7 +5,8 @@ import { DocumentLibrary } from './components/document-library';
 import { KnowledgeQA } from './components/knowledge-qa';
 import { SegmentedControl } from './components/segmented-control';
 import { OpinionSearch } from './components/OpinionSearch';
-import { fetchDocuments, type FolderNode, type DocumentRecord } from './api';
+import { SetupWizard } from './components/setup-wizard';
+import { fetchBootstrap, fetchDocuments, type BootstrapResponse, type FolderNode } from './api';
 import { DocumentTreeProvider } from './context/DocumentTreeContext';
 
 type Tab = "library" | "opinion" | "qa";
@@ -14,6 +15,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<Tab>("library");
   const [folderTree, setFolderTree] = useState<FolderNode[]>([]);
   const [isNavExpanded, setIsNavExpanded] = useState(true);
+  const [bootstrap, setBootstrap] = useState<BootstrapResponse | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [isBootLoading, setIsBootLoading] = useState(true);
 
   const loadFolderTree = useCallback(async () => {
     try {
@@ -24,9 +28,52 @@ export default function App() {
     }
   }, []);
 
-  useEffect(() => {
-    loadFolderTree();
+  const loadBootstrap = useCallback(async () => {
+    setIsBootLoading(true);
+    setBootError(null);
+    try {
+      const data = await fetchBootstrap();
+      setBootstrap(data);
+      if (data.configuration_complete) {
+        await loadFolderTree();
+      }
+    } catch (e) {
+      console.error("App: failed to bootstrap", e);
+      setBootError(e instanceof Error ? e.message : "启动信息加载失败");
+    } finally {
+      setIsBootLoading(false);
+    }
   }, [loadFolderTree]);
+
+  useEffect(() => {
+    loadBootstrap();
+  }, [loadBootstrap]);
+
+  if (isBootLoading) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[#fefdf6] text-slate-500">
+        正在启动 PaperMiner...
+      </div>
+    );
+  }
+
+  if (bootError) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[#fefdf6] px-6 text-center">
+        <div className="text-lg text-slate-700">启动失败：{bootError}</div>
+        <button
+          onClick={() => void loadBootstrap()}
+          className="rounded-full bg-slate-900 px-4 py-2 text-sm text-white transition hover:bg-slate-800"
+        >
+          重新加载
+        </button>
+      </div>
+    );
+  }
+
+  if (bootstrap && !bootstrap.configuration_complete) {
+    return <SetupWizard bootstrap={bootstrap} onConfigured={loadBootstrap} />;
+  }
 
   return (
     <DocumentTreeProvider>

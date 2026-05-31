@@ -10,8 +10,10 @@ from typing import List, Optional
 from langchain_core.embeddings import Embeddings
 from tenacity import retry, stop_after_attempt, wait_exponential
 import requests
+from paperminer_runtime import ensure_runtime_environment
 
 logger = logging.getLogger(__name__)
+RUNTIME_PATHS = ensure_runtime_environment()
 
 # 尝试导入 langchain-zhipu，若失败则使用自定义实现
 try:
@@ -91,7 +93,7 @@ def embed_documents_batch(
     documents: List[str],
     batch_size: int = 50,
     pdf_path: Optional[str] = None,
-    data_dir: str = "./data"
+    data_dir: str | None = None
 ) -> List[List[float]]:
     """批量 embedding 文档，支持错误处理。
 
@@ -107,6 +109,7 @@ def embed_documents_batch(
     Raises:
         RuntimeError: 若整批重试后仍然失败
     """
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
     embeddings = get_embeddings()
     all_embeddings = []
     failed_batches = []
@@ -133,7 +136,7 @@ def embed_documents_batch(
             logger.error(f"Batch {batch_index} 详细错误: {traceback.format_exc()}")
 
             # 写入 failed_batches.jsonl
-            failed_batches_path = os.path.join(data_dir, "failed_batches.jsonl")
+            failed_batches_path = os.path.join(resolved_data_dir, "failed_batches.jsonl")
             with open(failed_batches_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(failure_record, ensure_ascii=False) + "\n")
 

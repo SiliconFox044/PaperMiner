@@ -10,10 +10,12 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http import models
 
 from Paper_RAG.pipeline.embedding import get_embeddings, embed_documents_batch
+from paperminer_runtime import ensure_runtime_environment
 
 
 COLLECTION_NAME = "law_papers"
 VECTOR_SIZE = 2048  # 智谱 embedding-3 向量维度
+RUNTIME_PATHS = ensure_runtime_environment()
 
 # ── 单例 client ───────────────────────────────────────────────────────────────
 
@@ -21,7 +23,7 @@ _qdrant_client: QdrantClient | None = None
 _qdrant_client_path: str | None = None
 
 
-def get_qdrant_client(path: str = "./data/qdrant") -> QdrantClient:
+def get_qdrant_client(path: str | None = None) -> QdrantClient:
     """获取或创建单例 QdrantClient 实例。
 
     所有调用方在进程生命周期内共享同一个 client 实例。
@@ -34,6 +36,8 @@ def get_qdrant_client(path: str = "./data/qdrant") -> QdrantClient:
         共享的 QdrantClient 实例
     """
     global _qdrant_client, _qdrant_client_path
+    if path is None:
+        path = str(RUNTIME_PATHS.qdrant_dir)
     if _qdrant_client is None:
         _qdrant_client = QdrantClient(path=path)
         _qdrant_client_path = path
@@ -79,7 +83,7 @@ def create_collection_if_not_exists(client: QdrantClient, collection_name: str =
 def get_vector_store(
     embedding_batch_size: int = 50,
     collection_name: str = COLLECTION_NAME,
-    data_dir: str = "./data"
+    data_dir: str | None = None
 ) -> QdrantVectorStore:
     """获取或创建 QdrantVectorStore 实例。
 
@@ -91,7 +95,8 @@ def get_vector_store(
     Returns:
         可用于增量插入的 QdrantVectorStore 实例
     """
-    client = get_qdrant_client(path=os.path.join(data_dir, "qdrant"))
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
+    client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
     create_collection_if_not_exists(client, collection_name)
 
     embeddings = get_embeddings()
@@ -109,7 +114,7 @@ def add_chunks_to_vector_store(
     documents: List[Document],
     vector_store: Optional[QdrantVectorStore] = None,
     collection_name: str = COLLECTION_NAME,
-    data_dir: str = "./data",
+    data_dir: str | None = None,
     paper_id: str = "",
     source_filename: str = ""
 ) -> int:
@@ -144,7 +149,7 @@ def embed_and_store(
     chunks: List[str],
     metadatas: List[dict] = None,
     collection_name: str = COLLECTION_NAME,
-    data_dir: str = "./data",
+    data_dir: str | None = None,
     batch_size: int = 50,
     pdf_path: str = None,
     paper_id: str = "",
@@ -177,11 +182,13 @@ def embed_and_store(
         metadatas = [{} for _ in chunks]
 
     # 步骤 1：生成 embeddings
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
+
     vectors = embed_documents_batch(
         documents=chunks,
         batch_size=batch_size,
         pdf_path=pdf_path,
-        data_dir=data_dir
+        data_dir=resolved_data_dir
     )
 
     vectors_generated = len(vectors)
@@ -197,7 +204,7 @@ def embed_and_store(
     import uuid
     from qdrant_client.http import models as qdrant_models
 
-    client = get_qdrant_client(path=os.path.join(data_dir, "qdrant"))
+    client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
     create_collection_if_not_exists(client, collection_name)
 
     points = []
@@ -219,7 +226,7 @@ def embed_and_store(
     vectors_stored = len(points)
 
     # 步骤 4：读取失败批次数量
-    failed_batches_path = os.path.join(data_dir, "failed_batches.jsonl")
+    failed_batches_path = os.path.join(resolved_data_dir, "failed_batches.jsonl")
     failed_batches = 0
     if os.path.exists(failed_batches_path):
         with open(failed_batches_path, "r", encoding="utf-8") as f:
@@ -238,7 +245,7 @@ def embed_and_store(
 def count_paper_vectors(
     paper_id: str,
     collection_name: str = COLLECTION_NAME,
-    data_dir: str = "./data"
+    data_dir: str | None = None
 ) -> int:
     """统计 Qdrant 中属于指定论文的向量数量。
 
@@ -250,7 +257,8 @@ def count_paper_vectors(
     Returns:
         找到的向量数量，若 collection 不存在则返回 0。
     """
-    client = get_qdrant_client(path=os.path.join(data_dir, "qdrant"))
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
+    client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
     if not collection_exists(client, collection_name):
         return 0
 
@@ -274,7 +282,7 @@ def count_paper_vectors(
 def delete_paper_vectors(
     paper_id: str,
     collection_name: str = COLLECTION_NAME,
-    data_dir: str = "./data"
+    data_dir: str | None = None
 ) -> int:
     """从 Qdrant 中删除属于指定论文的所有向量。
 
@@ -286,7 +294,8 @@ def delete_paper_vectors(
     Returns:
         删除的向量数量，若无法确定数量则返回 -1。
     """
-    client = get_qdrant_client(path=os.path.join(data_dir, "qdrant"))
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
+    client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
 
     def _delete(key: str):
         client.delete(

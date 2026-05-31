@@ -5,8 +5,10 @@ import os
 from datetime import datetime
 from filelock import FileLock
 
+from paperminer_runtime import ensure_runtime_environment
 
-DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "data"))
+RUNTIME_PATHS = ensure_runtime_environment()
+DATA_DIR = str(RUNTIME_PATHS.data_dir)
 MD5_RECORDS_PATH = os.path.join(DATA_DIR, "md5_records.json")
 
 

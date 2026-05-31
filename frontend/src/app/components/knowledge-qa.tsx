@@ -3,7 +3,14 @@ import ReactMarkdown from "react-markdown";
 import { Send, ChevronDown, ChevronUp, PanelLeftClose, PanelLeftOpen, Filter } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
 import { DocumentSelectionModal } from "./DocumentSelectionModal";
-import { type Source } from "../api";
+import {
+  fetchQaCurrent,
+  fetchQaHistory,
+  saveQaCurrent,
+  saveQaHistory,
+  type SessionHistory,
+  type Source,
+} from "../api";
 
 interface Message {
   id: string;
@@ -87,23 +94,20 @@ export function KnowledgeQA() {
 
   // ── 会话状态 ───────────────────────────────────────────────────────────────
   const [sessions, setSessions] = useState<Session[]>([]);
-  const apiBase = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
 
   useEffect(() => {
-    fetch(`${apiBase}/api/history/qa`)
-      .then(r => r.json())
-      .then((data: Session[]) => setSessions(data))
+    fetchQaHistory()
+      .then((data: SessionHistory[]) => setSessions(data as Session[]))
       .catch(() => {});
-  }, [apiBase]);
+  }, []);
 
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(null);
 
   useEffect(() => {
-    fetch(`${apiBase}/api/history/qa/current`)
-      .then(r => r.json())
+    fetchQaCurrent()
       .then((data: { id: string | null }) => setCurrentSessionId(data.id))
       .catch(() => {});
-  }, [apiBase]);
+  }, []);
 
   const [sessionContextMenu, setSessionContextMenu] = useState<{
     x: number;
@@ -119,11 +123,7 @@ export function KnowledgeQA() {
   const persistSessions = (updater: Session[] | ((prev: Session[]) => Session[])) => {
     setSessions((prev) => {
       const newSessions = typeof updater === "function" ? (updater as (p: Session[]) => Session[])(prev) : updater;
-      fetch(`${apiBase}/api/history/qa`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(newSessions),
-      }).catch(e => console.error("Failed to persist sessions:", e));
+      saveQaHistory(newSessions as SessionHistory[]).catch(e => console.error("Failed to persist sessions:", e));
       return newSessions;
     });
   };
@@ -138,20 +138,12 @@ export function KnowledgeQA() {
     const updated = [newSession, ...sessions];
     persistSessions(updated);
     setCurrentSessionId(newSession.id);
-    fetch(`${apiBase}/api/history/qa/current`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id: newSession.id }),
-    });
+    saveQaCurrent(newSession.id).catch(() => {});
   };
 
   const handleSwitchSession = (id: string) => {
     setCurrentSessionId(id);
-    fetch(`${apiBase}/api/history/qa/current`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id }),
-    });
+    saveQaCurrent(id).catch(() => {});
     setSessionContextMenu(null);
   };
 
@@ -161,11 +153,7 @@ export function KnowledgeQA() {
     if (currentSessionId === id) {
       const next = updated[0]?.id ?? null;
       setCurrentSessionId(next);
-      fetch(`${apiBase}/api/history/qa/current`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: next }),
-      });
+      saveQaCurrent(next).catch(() => {});
     }
     setSessionContextMenu(null);
   };
@@ -203,11 +191,7 @@ export function KnowledgeQA() {
       activeSessionId = newSession.id;
       setSessions(activeSessions);
       setCurrentSessionId(activeSessionId);
-      fetch(`${apiBase}/api/history/qa/current`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: activeSessionId }),
-      });
+      saveQaCurrent(activeSessionId).catch(() => {});
     }
 
     const userMessage: Message = {
@@ -247,7 +231,7 @@ export function KnowledgeQA() {
     setSessions(withPlaceholder);
 
     try {
-      const res = await fetch(`${apiBase}/api/answer`, {
+      const res = await fetch(`/api/answer`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

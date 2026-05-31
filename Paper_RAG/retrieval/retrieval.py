@@ -18,6 +18,7 @@ from qdrant_client.models import Filter, FieldCondition, MatchAny, MinShould
 from Paper_RAG.pipeline.vector_store import COLLECTION_NAME, get_qdrant_client, collection_exists
 from Paper_RAG.pipeline.embedding import get_embeddings
 from Paper_RAG.utils.progress import progress_log as logger
+from paperminer_runtime import ensure_runtime_environment
 
 # ── Rerank API 超时配置 ─────────────────────────────────────────────────────
 _CONNECT_TIMEOUT = float(os.getenv("RERANK_CONNECT_TIMEOUT", "10"))
@@ -28,6 +29,7 @@ _READ_TIMEOUT = float(os.getenv("RERANK_READ_TIMEOUT", "60"))
 S_RERANK_API = "rerank_api"
 S_VECTOR_SEARCH = "vector_search"
 S_RERANK = "rerank"
+RUNTIME_PATHS = ensure_runtime_environment()
 
 
 def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Document]:
@@ -101,7 +103,7 @@ class VectorSearchWithReranker:
         collection_name: str = COLLECTION_NAME,
         search_kwargs: Optional[dict] = None,
         reranker_top_n: int = 5,
-        data_dir: str = "./data"
+        data_dir: str | None = None
     ):
         """初始化带 SiliconFlow BGE reranker 的向量搜索。
 
@@ -114,10 +116,10 @@ class VectorSearchWithReranker:
         self.collection_name = collection_name
         self.search_kwargs = search_kwargs or {"k": 20}
         self.reranker_top_n = reranker_top_n
-        self.data_dir = data_dir
+        self.data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
 
         # Initialize Qdrant client (join qdrant subdirectory)
-        qdrant_path = os.path.join(data_dir, "qdrant")
+        qdrant_path = os.path.join(self.data_dir, "qdrant")
         self.client = get_qdrant_client(path=qdrant_path)
 
         # Check if collection exists
@@ -207,7 +209,7 @@ RETRIEVAL_MODE = os.getenv("RETRIEVAL_MODE", "demo")
 def get_retriever(
     collection_name: str = COLLECTION_NAME,
     retrieval_mode: str = RETRIEVAL_MODE,
-    data_dir: str = "./data"
+    data_dir: str | None = None
 ) -> BaseRetriever:
     """根据检索模式获取对应 retriever 的工厂函数。
 
@@ -219,6 +221,7 @@ def get_retriever(
     Returns:
         配置好的 retriever 实例
     """
+    resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
     if retrieval_mode == "demo":
         # Demo 模式：纯向量检索 + SiliconFlow BGE Reranker
         # 返回 VectorSearchWithReranker 实例，供调用方使用 retrieve_and_rerank()
@@ -226,7 +229,7 @@ def get_retriever(
             collection_name=collection_name,
             search_kwargs={"k": 20},
             reranker_top_n=5,
-            data_dir=data_dir
+            data_dir=resolved_data_dir
         )
         return vs_with_reranker
     elif retrieval_mode == "full":

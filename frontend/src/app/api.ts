@@ -1,6 +1,8 @@
 /**
- * API client for Legal RAG Backend
- * BASE_URL 从环境变量读取，回退到 http://localhost:8000
+ * API client for PaperMiner backend.
+ *
+ * 开发环境默认走 Vite 的 /api 代理；
+ * 桌面/生产环境默认走同源请求。
  */
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -56,12 +58,83 @@ export interface UploadResponse {
   paper_id: string;
 }
 
+export interface SettingsProviderStatus {
+  env_name: string;
+  configured: boolean;
+  masked: string | null;
+}
+
+export interface BootstrapResponse {
+  version: string;
+  mode: string;
+  configuration_complete: boolean;
+  frontend_ready: boolean;
+  migration: {
+    available: boolean;
+    has_legacy_env: boolean;
+    has_legacy_data: boolean;
+    imported_env: boolean;
+    imported_registry: boolean;
+  };
+  settings_status: Record<string, SettingsProviderStatus>;
+  directories: {
+    root: string;
+    data: string;
+    config: string;
+    logs: string;
+    frontend_dist: string;
+  };
+}
+
+export interface SettingsStatusResponse {
+  configuration_complete: boolean;
+  env_path: string;
+  providers: Record<string, SettingsProviderStatus>;
+}
+
+export interface ValidateProviderResult {
+  configured: boolean;
+  valid: boolean | null;
+  message: string;
+}
+
+export interface ValidateApiKeysResponse {
+  results: Record<string, ValidateProviderResult>;
+}
+
+export interface SessionHistory {
+  id: string;
+  title: string;
+  createdAt: number;
+  messages: Array<{
+    id: string;
+    type: "user" | "assistant";
+    content: string;
+    sources?: Source[];
+  }>;
+  isEditing?: boolean;
+}
+
+export interface OpinionHistoryItem {
+  id: string;
+  query: string;
+  results: RetrievedDocument[];
+  analysis: string | null;
+  analysis_sources: Record<string, unknown>[] | null;
+  topK: number;
+  timestamp: number;
+}
+
 // ─── Client ───────────────────────────────────────────────────────────────────
 
-const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL ?? "";
+
+function apiUrl(path: string): string {
+  return `${API_BASE_URL}${path}`;
+}
 
 async function post<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -82,7 +155,7 @@ async function post<T>(path: string, body: unknown): Promise<T> {
 }
 
 async function get<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`);
+  const res = await fetch(apiUrl(path));
   if (!res.ok) {
     let message = `HTTP ${res.status}`;
     try {
@@ -99,7 +172,7 @@ async function get<T>(path: string): Promise<T> {
 }
 
 async function patch<T>(path: string, body: unknown): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -120,7 +193,7 @@ async function patch<T>(path: string, body: unknown): Promise<T> {
 }
 
 async function del<T>(path: string): Promise<T> {
-  const res = await fetch(`${BASE_URL}${path}`, {
+  const res = await fetch(apiUrl(path), {
     method: "DELETE",
   });
   if (!res.ok) {
@@ -200,7 +273,7 @@ export async function fetchUpload(file: File): Promise<{ status: string; paper_i
   const formData = new FormData();
   formData.append("file", file);
 
-  const res = await fetch(`${BASE_URL}/api/upload`, {
+  const res = await fetch(apiUrl("/api/upload"), {
     method: "POST",
     body: formData,
   });
@@ -289,7 +362,7 @@ export interface BatchDeleteResponse {
 }
 
 export async function batchDeleteDocuments(paperIds: string[]): Promise<BatchDeleteResponse> {
-  const res = await fetch(`${BASE_URL}/api/documents/batch`, {
+  const res = await fetch(apiUrl("/api/documents/batch"), {
     method: "DELETE",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ paper_ids: paperIds }),
@@ -314,7 +387,7 @@ export async function batchDeleteDocuments(paperIds: string[]): Promise<BatchDel
  * 重试失败的文档处理
  */
 export async function retryDocument(paperId: string): Promise<{ paper_id: string; status: string }> {
-  const res = await fetch(`${BASE_URL}/api/documents/${paperId}/retry`, {
+  const res = await fetch(apiUrl(`/api/documents/${paperId}/retry`), {
     method: "POST",
   });
   if (!res.ok) {
@@ -374,4 +447,65 @@ export async function pollDocumentStatus(
   };
 
   await poll();
+}
+
+export async function fetchBootstrap(): Promise<BootstrapResponse> {
+  return get<BootstrapResponse>("/api/app/bootstrap");
+}
+
+export async function fetchSettingsStatus(): Promise<SettingsStatusResponse> {
+  return get<SettingsStatusResponse>("/api/settings/status");
+}
+
+export async function saveApiKeys(payload: {
+  deepseek?: string;
+  zhipu?: string;
+  siliconflow?: string;
+  mineru?: string;
+}): Promise<SettingsStatusResponse> {
+  return post<SettingsStatusResponse>("/api/settings/api-keys", payload);
+}
+
+export async function validateApiKeys(payload: {
+  deepseek?: string;
+  zhipu?: string;
+  siliconflow?: string;
+  mineru?: string;
+} = {}): Promise<ValidateApiKeysResponse> {
+  return post<ValidateApiKeysResponse>("/api/settings/validate", payload);
+}
+
+export async function importLegacyState(overwrite = false): Promise<{
+  ok: boolean;
+  copied_env: boolean;
+  copied_data: boolean;
+  target_root: string;
+  migration: BootstrapResponse["migration"];
+  configuration_complete: boolean;
+}> {
+  return post("/api/app/migrate", { overwrite });
+}
+
+export async function fetchOpinionHistory(): Promise<OpinionHistoryItem[]> {
+  return get<OpinionHistoryItem[]>("/api/history/opinion");
+}
+
+export async function saveOpinionHistory(items: OpinionHistoryItem[]): Promise<{ ok: boolean }> {
+  return post("/api/history/opinion", items);
+}
+
+export async function fetchQaHistory(): Promise<SessionHistory[]> {
+  return get<SessionHistory[]>("/api/history/qa");
+}
+
+export async function saveQaHistory(items: SessionHistory[]): Promise<{ ok: boolean }> {
+  return post("/api/history/qa", items);
+}
+
+export async function fetchQaCurrent(): Promise<{ id: string | null }> {
+  return get<{ id: string | null }>("/api/history/qa/current");
+}
+
+export async function saveQaCurrent(id: string | null): Promise<{ ok: boolean }> {
+  return post("/api/history/qa/current", { id });
 }

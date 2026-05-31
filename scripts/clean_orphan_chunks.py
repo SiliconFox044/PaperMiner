@@ -8,12 +8,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from paperminer_runtime import ensure_runtime_environment
 from qdrant_client import QdrantClient
 from qdrant_client.models import Filter, FieldCondition, MatchValue, FilterSelector
 from Paper_RAG.pipeline.vector_store import COLLECTION_NAME
 from Paper_RAG.registry.paper_registry import load_registry
 
-DATA_DIR = Path(__file__).parent.parent / "data"
+RUNTIME_PATHS = ensure_runtime_environment()
+DATA_DIR = RUNTIME_PATHS.data_dir
 QDRANT_PATH = DATA_DIR / "qdrant"
 
 
