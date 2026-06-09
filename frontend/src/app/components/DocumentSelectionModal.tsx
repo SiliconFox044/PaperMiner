@@ -34,7 +34,7 @@ interface ModalTreeNode {
   children?: ModalTreeNode[];
   /** 仅 file 节点有 */
   filename?: string;
-  status?: "processing" | "ready";
+  status?: "queued" | "processing" | "ready";
 }
 
 function buildModalTree(
@@ -78,7 +78,7 @@ function calcChecked(
   folderToFilesMap: Record<string, Set<string>>
 ): boolean | "indeterminate" {
   if (node.type === "file") {
-    if (node.status === "processing") return false;
+    if (node.status === "queued" || node.status === "processing") return false;
     return selectedIds.has(node.id) ? true : false;
   }
 
@@ -108,7 +108,8 @@ function ModalTreeNode({
   const [expanded, setExpanded] = useState(false);
 
   const isFolder = node.type === "folder";
-  const isProcessing = node.type === "file" && node.status === "processing";
+  const isProcessing =
+    node.type === "file" && (node.status === "queued" || node.status === "processing");
   const checked = isFolder
     ? calcChecked(node, selectedIds, folderToFilesMap)
     : isProcessing

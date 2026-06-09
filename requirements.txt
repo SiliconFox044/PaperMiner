@@ -4,6 +4,7 @@ langchain-core==1.2.20
 langchain-community==0.4.1
 langchain-mineru==0.1.3
 langchain-openai==1.1.11
+langfuse==4.7.1
 langchain-qdrant==1.1.0
 langchain-text-splitters==1.1.1
 mineru-open-sdk==0.2.0

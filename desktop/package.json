@@ -18,10 +18,12 @@
     "productName": "PaperMiner",
     "files": [
       "main.js",
-      "preload.js"
+      "preload.js",
+      "assets/**/*"
     ],
     "directories": {
-      "output": "dist"
+      "output": "dist",
+      "buildResources": "assets"
     },
     "extraResources": [
       {
@@ -39,6 +41,7 @@
       "perMachine": false
     },
     "win": {
+      "icon": "paperminer-icon.ico",
       "signAndEditExecutable": false,
       "target": [
         "nsis"

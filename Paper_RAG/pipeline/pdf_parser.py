@@ -13,8 +13,9 @@ except ImportError as e:
 
 
 # MinerU API 解析模式："flash"（快速）或 "precision"（高精度）
-# 生产环境默认使用 precision 模式
-MINERU_MODE = os.getenv("MINERU_MODE", "precision")
+# 当前默认使用 flash 模式以提升吞吐
+MINERU_MODE = os.getenv("MINERU_MODE", "flash")
+MINERU_MAX_CONCURRENCY = max(1, int(os.getenv("MINERU_MAX_CONCURRENCY", "5")))
 
 # MinerU API token（从 .env 读取）
 MINERU_TOKEN = os.getenv("MINERU_API_KEY")
@@ -22,7 +23,7 @@ if MINERU_TOKEN:
     os.environ["MINERU_TOKEN"] = MINERU_TOKEN
 
 
-_mineru_upload_semaphore = threading.Semaphore(1)
+_mineru_upload_semaphore = threading.Semaphore(MINERU_MAX_CONCURRENCY)
 
 
 def parse_pdf(file_path: str, mode: str = MINERU_MODE) -> str:
@@ -31,7 +32,7 @@ def parse_pdf(file_path: str, mode: str = MINERU_MODE) -> str:
     Args:
         file_path: PDF 文件路径
         mode: MinerU 解析模式 - "flash"（快速）或 "precision"（精准）
-              默认取环境变量 MINERU_MODE，或回退为 "precision"
+              默认取环境变量 MINERU_MODE，或回退为 "flash"
 
     Returns:
         将所有文档以双换行符拼接而成的 Markdown 字符串
@@ -51,10 +52,7 @@ def parse_pdf(file_path: str, mode: str = MINERU_MODE) -> str:
             loader_kwargs["token"] = MINERU_TOKEN
 
         loader = MinerULoader(**loader_kwargs)
-        if mode == "precision":
-            with _mineru_upload_semaphore:
-                docs: List[Document] = loader.load()
-        else:
+        with _mineru_upload_semaphore:
             docs: List[Document] = loader.load()
     except Exception as e:
         print(f"\033[91m[ERROR] Failed to parse PDF with MinerU ({mode} mode): {e}\033[0m")

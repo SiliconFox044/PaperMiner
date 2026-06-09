@@ -9,6 +9,13 @@ let mainWindow = null;
 let splashWindow = null;
 let logPaths = null;
 
+function getWindowIconPath() {
+  if (process.platform === "win32") {
+    return path.join(__dirname, "assets", "paperminer-icon.ico");
+  }
+  return path.join(__dirname, "assets", "paperminer-icon.png");
+}
+
 function getLogPaths() {
   if (logPaths) {
     return logPaths;
@@ -73,6 +80,7 @@ function showSplash() {
     width: 420,
     height: 260,
     frame: false,
+    icon: getWindowIconPath(),
     resizable: false,
     movable: false,
     show: true,
@@ -164,6 +172,7 @@ function launchMainWindow(port) {
     height: 960,
     minWidth: 1120,
     minHeight: 760,
+    icon: getWindowIconPath(),
     backgroundColor: "#fefdf6",
     show: false,
     webPreferences: {

@@ -233,7 +233,10 @@ export function KnowledgeQA() {
     try {
       const res = await fetch(`/api/answer`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          ...(activeSessionId ? { "X-Langfuse-Session-Id": activeSessionId } : {}),
+        },
         body: JSON.stringify({
           question: userMessage.content,
           paper_ids: selectedScope.length > 0 ? selectedScope : undefined,

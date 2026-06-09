@@ -61,7 +61,7 @@ function StatusIcon({
   onRetry?: () => void;
   onRetryDelete?: () => void;
 }) {
-  if (status === "processing" || status === "deleting") {
+  if (status === "queued" || status === "processing" || status === "deleting") {
     return <Loader2 className="w-4 h-4 text-muted-foreground animate-spin" />;
   }
   if (status === "ready") {
@@ -101,6 +101,7 @@ function StatusIcon({
 }
 
 function StatusText({ status }: { status: string }) {
+  if (status === "queued") return "排队中";
   if (status === "processing") return "解析中";
   if (status === "deleting") return "删除中";
   if (status === "ready") return "已完成";
@@ -535,23 +536,7 @@ export function DocumentLibrary({
       pollingIntervalsRef.current.delete(paperId);
     }
 
-    let attempts = 0;
-    const maxAttempts = 25;
-
     const intervalId = window.setInterval(async () => {
-      if (attempts >= maxAttempts) {
-        clearInterval(intervalId);
-        pollingIntervalsRef.current.delete(paperId);
-        setAllDocuments((prev) =>
-          prev.map((d) => d.id === paperId && d.status === "processing" ? { ...d, status: "failed" as const } : d)
-        );
-        setDocuments((prev) =>
-          prev.map((d) => d.id === paperId && d.status === "processing" ? { ...d, status: "failed" as const } : d)
-        );
-        return;
-      }
-      attempts++;
-
       try {
         const data = await fetchDocuments();
         const doc = data.documents.find((d) => d.id === paperId);
@@ -562,19 +547,15 @@ export function DocumentLibrary({
           setDocuments((prev) =>
             prev.map((d) => d.id === paperId ? { ...d, status: doc.status } : d)
           );
-          if (doc.status === "ready" || doc.status === "failed") {
+          if (doc.status === "ready" || doc.status === "failed" || doc.status === "delete_failed") {
             clearInterval(intervalId);
             pollingIntervalsRef.current.delete(paperId);
           }
         } else {
           clearInterval(intervalId);
           pollingIntervalsRef.current.delete(paperId);
-          setAllDocuments((prev) =>
-            prev.map((d) => d.id === paperId ? { ...d, status: "failed" as const } : d)
-          );
-          setDocuments((prev) =>
-            prev.map((d) => d.id === paperId ? { ...d, status: "failed" as const } : d)
-          );
+          setAllDocuments((prev) => prev.filter((d) => d.id !== paperId));
+          setDocuments((prev) => prev.filter((d) => d.id !== paperId));
         }
       } catch { /* 网络抖动，继续下一次轮询 */ }
     }, 8000);
@@ -595,17 +576,27 @@ export function DocumentLibrary({
         const result = await fetchUpload(file);
         setUploadStatus(`已上传：${file.name}`);
 
-        // 立即插入一条处理中的记录
-        const processingDoc: DocumentRecord = {
+        const existingDoc = allDocuments.find((d) => d.id === result.paper_id);
+
+        // 立即插入或更新一条记录，状态以服务端返回为准
+        const nextDoc: DocumentRecord = {
           id: result.paper_id,
           title: file.name.replace(/\.pdf$/i, ""),
           addedDate: new Date().toISOString().slice(0, 10),
-          status: "processing",
-          folder_id: "uncategorized",
+          status: result.status,
+          folder_id: existingDoc?.folder_id ?? "uncategorized",
         };
-        setAllDocuments((prev) => [...prev, processingDoc]);
+        setAllDocuments((prev) =>
+          prev.some((d) => d.id === result.paper_id)
+            ? prev.map((d) => d.id === result.paper_id ? { ...d, ...nextDoc } : d)
+            : [...prev, nextDoc]
+        );
         if (!selectedFolderId || selectedFolderId === "uncategorized") {
-          setDocuments((prev) => [...prev, processingDoc]);
+          setDocuments((prev) =>
+            prev.some((d) => d.id === result.paper_id)
+              ? prev.map((d) => d.id === result.paper_id ? { ...d, ...nextDoc } : d)
+              : [...prev, nextDoc]
+          );
         }
 
         // 为每个文件单独管理一个轮询，互不干扰
@@ -790,14 +781,14 @@ export function DocumentLibrary({
   };
 
   const handleRetry = async (paperId: string) => {
-    setAllDocuments((prev: DocumentRecord[]) =>
-      prev.map((d: DocumentRecord) => d.id === paperId ? { ...d, status: "processing" as const } : d)
-    );
-    setDocuments((prev: DocumentRecord[]) =>
-      prev.map((d: DocumentRecord) => d.id === paperId ? { ...d, status: "processing" as const } : d)
-    );
     try {
-      await retryDocument(paperId);
+      const result = await retryDocument(paperId);
+      setAllDocuments((prev: DocumentRecord[]) =>
+        prev.map((d: DocumentRecord) => d.id === paperId ? { ...d, status: result.status } : d)
+      );
+      setDocuments((prev: DocumentRecord[]) =>
+        prev.map((d: DocumentRecord) => d.id === paperId ? { ...d, status: result.status } : d)
+      );
       startPolling(paperId);
     } catch (err) {
       setAllDocuments((prev: DocumentRecord[]) =>
@@ -1169,12 +1160,17 @@ export function DocumentLibrary({
                       </ContextMenuContent>
                     </ContextMenu>
 
-                    <div className="flex items-center gap-8 flex-shrink-0">
+                    <div className="flex items-center gap-4 flex-shrink-0">
                       <span className="text-sm text-muted-foreground whitespace-nowrap">
                         {doc.addedDate}
                       </span>
-                      <div className="w-5 flex items-center justify-center">
-                        <StatusIcon status={doc.status} onRetry={() => handleRetry(doc.id)} onRetryDelete={() => handleRetryDelete(doc.id)} />
+                      <div className="flex items-center gap-2 whitespace-nowrap">
+                        <span className="text-sm text-muted-foreground">
+                          <StatusText status={doc.status} />
+                        </span>
+                        <div className="w-5 flex items-center justify-center">
+                          <StatusIcon status={doc.status} onRetry={() => handleRetry(doc.id)} onRetryDelete={() => handleRetryDelete(doc.id)} />
+                        </div>
                       </div>
                     </div>
                   </div>

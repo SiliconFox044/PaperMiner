@@ -45,10 +45,16 @@
 - `SILICONFLOW_API_KEY`
 - `MINERU_API_KEY`
 
+可选观测配置：
+- `LANGFUSE_PUBLIC_KEY`
+- `LANGFUSE_SECRET_KEY`
+- `LANGFUSE_BASE_URL`（自建 Langfuse 时填写；默认 `https://cloud.langfuse.com`）
+
 说明：
 - 首版不内置平台账号
 - 首版不支持离线模型
 - 软件本体可以分发，但核心功能依赖联网
+- Langfuse tracing 为可选能力；未配置时应用会自动降级为无 tracing 模式
 
 ## 运行时目录
 
@@ -134,6 +140,27 @@ pnpm dev
 - 保存 API Key 到运行时 `config/.env`
 - 对 DeepSeek、智谱、SiliconFlow 做在线连通性校验
 - 导入旧版仓库中的 `data/` 与 `.env`
+
+## Langfuse Tracing
+
+后端已为以下关键链路接入 Langfuse tracing：
+- `/api/retrieve` 的向量检索、rerank、观点分析
+- `/api/answer` 的检索、QA 生成、结构化解析
+- PDF 处理流水线中的 embedding 批处理与入库前主流程
+
+启用方式：
+
+```bash
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+LANGFUSE_BASE_URL=https://cloud.langfuse.com
+LANGFUSE_TRACING_ENABLED=true
+```
+
+说明：
+- 应用会在 Langfuse SDK 存在且密钥已配置时自动启用 tracing
+- 代码同时兼容 `LANGFUSE_HOST`，但优先使用 `LANGFUSE_BASE_URL`
+- 为降低敏感信息暴露风险，接入层会对常见邮箱、手机号、Bearer token 与 key/value 形式的密钥做基础脱敏
 
 ## 打包桌面版
 

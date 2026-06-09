@@ -37,14 +37,23 @@ export interface FolderNode {
   /** 文件节点专属：所属文件夹ID，仅 type === "file" 时有值 */
   folder_id?: string;
   /** 文件节点专属：处理状态，仅 type === "file" 时有值 */
-  status?: "processing" | "ready";
+  status?: "queued" | "processing" | "ready";
 }
+
+export type DocumentStatus =
+  | "queued"
+  | "processing"
+  | "ready"
+  | "failed"
+  | "deleting"
+  | "delete_failed"
+  | "pending";
 
 export interface DocumentRecord {
   id: string;
   title: string;
   addedDate: string;
-  status: "processing" | "ready" | "failed" | "deleting" | "delete_failed" | "pending";
+  status: DocumentStatus;
   folder_id: string;
 }
 
@@ -54,7 +63,7 @@ export interface DocumentLibraryResponse {
 }
 
 export interface UploadResponse {
-  status: string;
+  status: DocumentStatus;
   paper_id: string;
 }
 
@@ -271,7 +280,7 @@ export async function fetchDocuments(): Promise<DocumentLibraryResponse> {
  * POST /api/upload
  * PDF 文件上传（真实请求）
  */
-export async function fetchUpload(file: File): Promise<{ status: string; paper_id: string }> {
+export async function fetchUpload(file: File): Promise<UploadResponse> {
   const formData = new FormData();
   formData.append("file", file);
 
@@ -291,7 +300,7 @@ export async function fetchUpload(file: File): Promise<{ status: string; paper_i
     }
     throw new Error(message);
   }
-  return res.json() as Promise<{ status: string; paper_id: string }>;
+  return res.json() as Promise<UploadResponse>;
 }
 
 /**
@@ -388,7 +397,7 @@ export async function batchDeleteDocuments(paperIds: string[]): Promise<BatchDel
  * POST /api/documents/{paper_id}/retry
  * 重试失败的文档处理
  */
-export async function retryDocument(paperId: string): Promise<{ paper_id: string; status: string }> {
+export async function retryDocument(paperId: string): Promise<UploadResponse> {
   const res = await fetch(apiUrl(`/api/documents/${paperId}/retry`), {
     method: "POST",
   });
@@ -404,7 +413,7 @@ export async function retryDocument(paperId: string): Promise<{ paper_id: string
     }
     throw new Error(message);
   }
-  return res.json() as Promise<{ paper_id: string; status: string }>;
+  return res.json() as Promise<UploadResponse>;
 }
 
 /**
@@ -417,14 +426,14 @@ export async function retryDocument(paperId: string): Promise<{ paper_id: string
  */
 export async function pollDocumentStatus(
   paperId: string,
-  onStatusChange: (status: string) => void,
+  onStatusChange: (status: DocumentStatus) => void,
   intervalMs: number = 3000,
-  maxAttempts: number = 60
+  maxAttempts: number = 0
 ): Promise<void> {
   let attempts = 0;
 
   const poll = async (): Promise<void> => {
-    if (attempts >= maxAttempts) {
+    if (maxAttempts > 0 && attempts >= maxAttempts) {
       return;
     }
     attempts++;
@@ -434,9 +443,11 @@ export async function pollDocumentStatus(
       const doc = data.documents.find((d) => d.id === paperId);
       if (doc) {
         onStatusChange(doc.status);
-        if (doc.status === "ready" || doc.status === "failed") {
+        if (doc.status === "ready" || doc.status === "failed" || doc.status === "delete_failed") {
           return;
         }
+      } else {
+        return;
       }
       // 继续轮询
       await new Promise((resolve) => setTimeout(resolve, intervalMs));

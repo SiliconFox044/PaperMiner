@@ -19,6 +19,7 @@ from Paper_RAG.pipeline.vector_store import COLLECTION_NAME, get_qdrant_client, 
 from Paper_RAG.pipeline.embedding import get_embeddings
 from Paper_RAG.utils.progress import progress_log as logger
 from paperminer_runtime import ensure_runtime_environment
+from paperminer_observability import observe, start_observation, update_current_span
 
 # ── Rerank API 超时配置 ─────────────────────────────────────────────────────
 _CONNECT_TIMEOUT = float(os.getenv("RERANK_CONNECT_TIMEOUT", "10"))
@@ -32,6 +33,7 @@ S_RERANK = "rerank"
 RUNTIME_PATHS = ensure_runtime_environment()
 
 
+@observe(name="siliconflow-rerank", capture_input=False, capture_output=False)
 def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Document]:
     """调用硅基流动 API 对文档重排序。
 
@@ -46,6 +48,15 @@ def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Do
     t0 = time.perf_counter()
     api_key = os.getenv("SILICONFLOW_API_KEY")
     base_url = os.getenv("SILICONFLOW_BASE_URL", "https://api.siliconflow.cn/v1")
+    update_current_span(
+        metadata={
+            "provider": "siliconflow",
+            "query_length": len(query),
+            "documents_count": len(docs),
+            "top_n": top_n,
+            "base_url": base_url,
+        }
+    )
 
     logger(module="retrieval", api="rerank", stage="rerank_api_start", status="start",
            elapsed_ms=0, docs_count=len(docs), top_n=top_n)
@@ -76,6 +87,7 @@ def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Do
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
         logger(module="retrieval", api="rerank", stage="rerank_api_done", status="done",
                elapsed_ms=elapsed_ms, results_count=results_count, top_n=top_n)
+        update_current_span(output={"results_count": results_count, "http_status": http_status})
 
     except Exception as e:
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -83,6 +95,10 @@ def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Do
         exc_msg = str(e)[:80]
         logger(module="retrieval", api="rerank", stage="rerank_api_fail", status="fail",
                elapsed_ms=elapsed_ms, error_type=exc_type, error_msg=exc_msg)
+        update_current_span(
+            output={"error_type": exc_type, "error_message": exc_msg},
+            metadata={"status": "failed"},
+        )
         raise
 
     # results 是按 relevance_score 降序排列的列表，每项含 index 和 relevance_score
@@ -139,6 +155,7 @@ class VectorSearchWithReranker:
             search_kwargs=self.search_kwargs
         )
 
+    @observe(name="retrieve-and-rerank", capture_input=False, capture_output=False)
     def retrieve_and_rerank(
         self,
         query: str,
@@ -159,25 +176,39 @@ class VectorSearchWithReranker:
         # 构造 Qdrant filter（如果指定了 paper_ids）
         # 兼容两种存储位置：顶层 paper_id 和 metadata.paper_id
         k = self.search_kwargs.get("k", 20)
+        update_current_span(
+            metadata={
+                "collection_name": self.collection_name,
+                "query_length": len(query),
+                "paper_ids_count": len(paper_ids or []),
+                "vector_search_k": k,
+            }
+        )
 
         logger(module="retrieval", api="retrieve_and_rerank", stage="vector_search_start",
                status="start", elapsed_ms=0, k=k, has_paper_ids=paper_ids is not None)
 
-        if paper_ids:
-            qdrant_filter = Filter(
-                min_should=MinShould(
-                    min_count=1,
-                    conditions=[
-                        FieldCondition(key="paper_id", match=MatchAny(any=paper_ids)),
-                        FieldCondition(key="metadata.paper_id", match=MatchAny(any=paper_ids)),
-                    ]
+        with start_observation(
+            "qdrant-vector-search",
+            metadata={"collection_name": self.collection_name, "vector_search_k": k},
+        ) as vector_span:
+            if paper_ids:
+                qdrant_filter = Filter(
+                    min_should=MinShould(
+                        min_count=1,
+                        conditions=[
+                            FieldCondition(key="paper_id", match=MatchAny(any=paper_ids)),
+                            FieldCondition(key="metadata.paper_id", match=MatchAny(any=paper_ids)),
+                        ]
+                    )
                 )
-            )
-            logger(module="retrieval", api="retrieve_and_rerank", stage="filter_debug",
-                   status="info", filter_info=f"paper_ids={paper_ids}")
-            docs = self.vector_store.similarity_search(query, k=k, filter=qdrant_filter)
-        else:
-            docs = self.vector_store.similarity_search(query, k=k)
+                logger(module="retrieval", api="retrieve_and_rerank", stage="filter_debug",
+                       status="info", filter_info=f"paper_ids={paper_ids}")
+                docs = self.vector_store.similarity_search(query, k=k, filter=qdrant_filter)
+            else:
+                docs = self.vector_store.similarity_search(query, k=k)
+            if vector_span is not None:
+                vector_span.update(output={"docs_count": len(docs)})
 
         vector_elapsed = round((time.perf_counter() - t0) * 1000, 2)
         logger(module="retrieval", api="retrieve_and_rerank", stage="vector_search_done",
@@ -197,6 +228,12 @@ class VectorSearchWithReranker:
         logger(module="retrieval", api="retrieve_and_rerank", stage="rerank_done",
                status="done", elapsed_ms=rerank_elapsed, top_docs_count=len(top_docs))
 
+        update_current_span(
+            output={
+                "retrieved_docs_count": len(docs),
+                "top_docs_count": len(top_docs),
+            }
+        )
         return top_docs
 
 

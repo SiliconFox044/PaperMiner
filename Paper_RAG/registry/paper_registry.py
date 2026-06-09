@@ -147,7 +147,7 @@ def register_paper(registry: dict, pdf_path: str) -> str:
 
     if paper_id in papers:
         existing = papers[paper_id]
-        if existing.get("status") in ("completed", "processing"):
+        if existing.get("status") in ("completed", "queued", "processing"):
             raise ValueError("already_exists")
         # 允许重新注册：适用于状态为 "failed" 或 "processing" 的条目
 
@@ -186,7 +186,7 @@ def update_status(registry: dict, paper_id: str, status: str, **kwargs) -> None:
     if paper_id not in papers:
         raise KeyError(f"paper_id '{paper_id}' not found in registry")
 
-    if status not in ("pending", "processing", "completed", "failed", "deleting", "delete_failed"):
+    if status not in ("pending", "queued", "processing", "completed", "failed", "deleting", "delete_failed"):
         raise ValueError(f"Invalid status: {status}")
 
     papers[paper_id]["status"] = status

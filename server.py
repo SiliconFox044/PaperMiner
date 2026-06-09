@@ -1,9 +1,9 @@
-"""LegalRAG HTTP API Server.
+﻿"""LegalRAG HTTP API Server.
 
-独立 Web 服务入口，不修改 Paper_RAG/ 内部任何现有文件，
-只从外部导入并调用其中的模块。
+鐙珛 Web 鏈嶅姟鍏ュ彛锛屼笉淇敼 Paper_RAG/ 鍐呴儴浠讳綍鐜版湁鏂囦欢锛?
+鍙粠澶栭儴瀵煎叆骞惰皟鐢ㄥ叾涓殑妯″潡銆?
 
-启动命令：python server.py 或 uvicorn server:app --reload --port 8000
+鍚姩鍛戒护锛歱ython server.py 鎴?uvicorn server:app --reload --port 8000
 """
 
 import asyncio
@@ -15,7 +15,10 @@ import socket
 import shutil
 import tempfile
 import threading
+import queue
 import uuid
+from dataclasses import dataclass
+from datetime import datetime
 from hashlib import md5
 from pathlib import Path
 from time import perf_counter
@@ -23,7 +26,7 @@ from typing import Optional
 
 os.environ['NO_PROXY'] = '*' 
 
-# ── 路径初始化（必须优先）─────────────────────────────────────────────────────
+# 鈹€鈹€ 璺緞鍒濆鍖栵紙蹇呴』浼樺厛锛夆攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 sys.path.insert(0, os.path.dirname(__file__))
 
 from paperminer_runtime import (
@@ -34,10 +37,11 @@ from paperminer_runtime import (
     import_legacy_state,
     is_configuration_complete,
 )
+from paperminer_observability import invoke_langchain_runnable, shutdown_langfuse, start_observation
 
 RUNTIME_PATHS = ensure_runtime_environment()
 
-# ── FastAPI 框架────────────────────────────────────────────────────────────────
+# 鈹€鈹€ FastAPI 妗嗘灦鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -45,7 +49,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import requests
 
-# ── Paper_RAG 核心模块导入───────────────────────────────────────────────────────
+# 鈹€鈹€ Paper_RAG 鏍稿績妯″潡瀵煎叆鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 from Paper_RAG.core.main import answer_question, get_retriever, COLLECTION_NAME
 from Paper_RAG.registry.paper_registry import (
     load_registry,
@@ -58,6 +62,7 @@ from Paper_RAG.registry.paper_registry import (
     update_paper_status,
     delete_single_paper,
 )
+from Paper_RAG.registry.paper_locks import get_paper_lock
 from Paper_RAG.pipeline.vector_store import get_vector_store, add_chunks_to_vector_store
 from Paper_RAG.pipeline.pdf_parser import parse_pdf
 from Paper_RAG.pipeline.text_cleaner import clean_markdown
@@ -65,17 +70,19 @@ from Paper_RAG.pipeline.chunk_splitter import split_chunks
 from Paper_RAG.pipeline.embedding import embed_documents_batch, compute_md5
 from Paper_RAG.utils.progress import progress_log
 
-# ── 项目路径常量────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 椤圭洰璺緞甯搁噺鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 DATA_DIR = str(RUNTIME_PATHS.data_dir)
+PIPELINE_MAX_WORKERS = 4
+UPLOAD_QUEUE_MAXSIZE = 20
 
-# ── 日志配置────────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏃ュ織閰嶇疆鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger(__name__)
 
-# ── 日志工具常量 ───────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏃ュ織宸ュ叿甯搁噺 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 LOG_PREFIX = "PROGRESS"
 
-# 阶段名称常量
+# 闃舵鍚嶇О甯搁噺
 S_REQUEST_START = "request_start"
 S_REQUEST_DONE = "request_done"
 S_RETRIEVE = "retrieve"
@@ -100,17 +107,17 @@ S_JSON_PARSE_START = "json_parse_start"
 S_EMPTY_RETURN = "empty_return"
 S_NO_QUALITY_DOCS = "no_quality_docs"
 
-# ── 日志辅助函数 ──────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏃ュ織杈呭姪鍑芥暟 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 
 def _gen_request_id() -> str:
-    """生成唯一的 request_id"""
+    """Endpoint handler."""
     return uuid.uuid4().hex[:16]
 
 
 def _log(module: str, api: str, request_id: str, stage: str, status: str,
         elapsed_ms: float = 0, **kwargs):
-    """统一日志输出"""
+    """缁熶竴鏃ュ織杈撳嚭"""
     base = {
         "module": module,
         "api": api,
@@ -124,11 +131,326 @@ def _log(module: str, api: str, request_id: str, stage: str, status: str,
 
 
 def _exc_summary(e: Exception, max_len: int = 80) -> str:
-    """将异常转为短摘要文本"""
+    """Endpoint handler."""
     msg = f"{type(e).__name__}: {str(e)}"
     return msg[:max_len] if len(msg) > max_len else msg
 
-# ── FastAPI 应用初始化──────────────────────────────────────────────────────────
+# 鈹€鈹€ FastAPI 搴旂敤鍒濆鍖栤攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+@dataclass(frozen=True)
+class UploadJob:
+    paper_id: str
+    source_pdf_path: str
+    original_filename: str
+    task_token: str
+    request_id: str
+    queued_at: float
+
+
+def _utc_now_iso() -> str:
+    return datetime.utcnow().isoformat()
+
+
+def _parse_chunk_count(paper_id: str, full_md5: str | None = None) -> int:
+    chunks_json_path = RUNTIME_PATHS.papers_dir / paper_id / "chunks.json"
+    if chunks_json_path.exists():
+        try:
+            with open(chunks_json_path, "r", encoding="utf-8") as f:
+                chunks = json.load(f)
+            if isinstance(chunks, list):
+                return len(chunks)
+        except Exception:
+            logger.warning("[%s] failed to read chunks.json for chunk_count", paper_id, exc_info=True)
+
+    try:
+        from Paper_RAG.registry.md5_records import load_md5_records
+
+        md5_records = load_md5_records()
+        if full_md5 and full_md5 in md5_records:
+            return int(md5_records[full_md5].get("chunk_count", 0) or 0)
+        for recorded_md5, meta in md5_records.items():
+            if recorded_md5.startswith(paper_id):
+                return int(meta.get("chunk_count", 0) or 0)
+    except Exception:
+        logger.warning("[%s] failed to read md5_records for chunk_count", paper_id, exc_info=True)
+    return 0
+
+
+class UploadQueueFullError(RuntimeError):
+    pass
+
+
+class UploadJobManager:
+    def __init__(self, max_workers: int, max_unfinished: int):
+        self.max_workers = max_workers
+        self.max_unfinished = max_unfinished
+        self.queue: queue.Queue[UploadJob] = queue.Queue(maxsize=max_unfinished)
+        self.lock = threading.RLock()
+        self._started = False
+        self._workers: list[threading.Thread] = []
+        self._active: dict[str, str] = {}
+        self._submitted: dict[str, str] = {}
+
+    def start(self) -> None:
+        with self.lock:
+            if self._started:
+                return
+            self._started = True
+            for index in range(self.max_workers):
+                worker = threading.Thread(
+                    target=self._worker_loop,
+                    name=f"upload-pipeline-worker-{index + 1}",
+                    daemon=True,
+                )
+                worker.start()
+                self._workers.append(worker)
+            logger.info(
+                "[upload-queue] started workers=%s max_unfinished=%s",
+                self.max_workers,
+                self.max_unfinished,
+            )
+
+    def status(self) -> dict:
+        with self.lock:
+            return {
+                "queue_size": self.queue.qsize(),
+                "active_workers": len(self._active),
+                "max_workers": self.max_workers,
+                "max_unfinished": self.max_unfinished,
+                "submitted_jobs": len(self._submitted),
+            }
+
+    def count_unfinished_locked(self, registry: dict) -> int:
+        return sum(
+            1
+            for paper in registry.get("papers", {}).values()
+            if paper.get("status") in ("queued", "processing")
+        )
+
+    def has_capacity_locked(self, registry: dict) -> bool:
+        return self.count_unfinished_locked(registry) < self.max_unfinished
+
+    def submit_locked(self, job: UploadJob) -> None:
+        existing_token = self._submitted.get(job.paper_id)
+        if existing_token == job.task_token:
+            logger.info("[upload-queue] duplicate submit skipped paper_id=%s", job.paper_id)
+            return
+        try:
+            self.queue.put_nowait(job)
+        except queue.Full as exc:
+            raise UploadQueueFullError("upload queue is full") from exc
+        self._submitted[job.paper_id] = job.task_token
+        logger.info(
+            "[upload-queue] submitted paper_id=%s qsize=%s active=%s",
+            job.paper_id,
+            self.queue.qsize(),
+            len(self._active),
+        )
+
+    def submit_existing(self, job: UploadJob) -> None:
+        with self.lock:
+            self.submit_locked(job)
+
+    def restore_unfinished_jobs(self) -> int:
+        restored = 0
+        with self.lock:
+            registry = load_registry()
+            papers = registry.get("papers", {})
+            changed = False
+            for paper_id, paper in papers.items():
+                status = paper.get("status")
+                if status not in ("queued", "processing"):
+                    continue
+                if restored >= self.max_unfinished:
+                    paper["status"] = "failed"
+                    paper["error_msg"] = "Upload queue capacity exceeded during startup restore; please retry"
+                    changed = True
+                    continue
+                source_pdf_path = paper.get("pdf_path") or str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
+                if not os.path.exists(source_pdf_path):
+                    paper["status"] = "failed"
+                    paper["error_msg"] = "source.pdf missing during startup restore"
+                    changed = True
+                    continue
+                if status == "processing":
+                    paper["status"] = "queued"
+                    paper["error_msg"] = "Recovered after service restart"
+                    changed = True
+                task_token = paper.get("task_token") or str(uuid.uuid4())
+                if paper.get("task_token") != task_token:
+                    paper["task_token"] = task_token
+                    changed = True
+                self.submit_locked(
+                    UploadJob(
+                        paper_id=paper_id,
+                        source_pdf_path=source_pdf_path,
+                        original_filename=paper.get("original_filename", paper_id),
+                        task_token=task_token,
+                        request_id="startup-restore",
+                        queued_at=perf_counter(),
+                    )
+                )
+                restored += 1
+            if changed:
+                save_registry(registry)
+        if restored:
+            logger.info("[upload-queue] restored unfinished jobs count=%s", restored)
+        return restored
+
+    def _worker_loop(self) -> None:
+        while True:
+            job = self.queue.get()
+            try:
+                self._run_job(job)
+            finally:
+                with self.lock:
+                    if self._submitted.get(job.paper_id) == job.task_token:
+                        self._submitted.pop(job.paper_id, None)
+                    self._active.pop(job.paper_id, None)
+                self.queue.task_done()
+
+    def _transition_to_processing(self, job: UploadJob) -> bool:
+        with get_paper_lock(job.paper_id):
+            with self.lock:
+                registry = load_registry()
+                paper = registry.get("papers", {}).get(job.paper_id)
+                if not paper:
+                    logger.info("[%s] worker skip: registry record missing", job.paper_id)
+                    return False
+                if paper.get("task_token") != job.task_token:
+                    logger.info("[%s] worker skip: stale task_token", job.paper_id)
+                    return False
+                if paper.get("status") != "queued":
+                    logger.info("[%s] worker skip: status=%s", job.paper_id, paper.get("status"))
+                    return False
+                paper["status"] = "processing"
+                paper["error_msg"] = None
+                paper["processing_started_at"] = _utc_now_iso()
+                save_registry(registry)
+                self._active[job.paper_id] = job.task_token
+                logger.info(
+                    "[upload-queue] start paper_id=%s wait_ms=%.2f qsize=%s active=%s",
+                    job.paper_id,
+                    (perf_counter() - job.queued_at) * 1000,
+                    self.queue.qsize(),
+                    len(self._active),
+                )
+                return True
+
+    def _should_abort(self, job: UploadJob) -> bool:
+        try:
+            registry = load_registry()
+            paper = registry.get("papers", {}).get(job.paper_id)
+            if not paper:
+                logger.info("[%s] abort: registry record missing", job.paper_id)
+                return True
+            if paper.get("task_token") != job.task_token:
+                logger.info("[%s] abort: task_token changed", job.paper_id)
+                return True
+            if paper.get("status") == "deleting":
+                logger.info("[%s] abort: status=deleting", job.paper_id)
+                return True
+            return False
+        except Exception:
+            return False
+
+    def _finish_success(self, job: UploadJob, chunk_count: int) -> None:
+        with get_paper_lock(job.paper_id):
+            with self.lock:
+                registry = load_registry()
+                paper = registry.get("papers", {}).get(job.paper_id)
+                if not paper:
+                    logger.info("[%s] completed write skipped: registry record missing", job.paper_id)
+                    return
+                if paper.get("task_token") != job.task_token:
+                    logger.info("[%s] completed write skipped: stale task_token", job.paper_id)
+                    return
+                if paper.get("status") == "deleting":
+                    logger.info("[%s] completed write skipped: status=deleting", job.paper_id)
+                    return
+                paper["status"] = "completed"
+                paper["chunk_count"] = chunk_count
+                paper["completed_at"] = _utc_now_iso()
+                paper["error_msg"] = None
+                save_registry(registry)
+
+    def _finish_failed(self, job: UploadJob, error: BaseException) -> None:
+        with get_paper_lock(job.paper_id):
+            with self.lock:
+                registry = load_registry()
+                paper = registry.get("papers", {}).get(job.paper_id)
+                if not paper:
+                    logger.info("[%s] failed write skipped: registry record missing", job.paper_id)
+                    return
+                if paper.get("task_token") != job.task_token:
+                    logger.info("[%s] failed write skipped: stale task_token", job.paper_id)
+                    return
+                if paper.get("status") == "deleting":
+                    logger.info("[%s] failed write skipped: status=deleting", job.paper_id)
+                    return
+                paper["status"] = "failed"
+                paper["error_msg"] = str(error)
+                save_registry(registry)
+
+    def _run_job(self, job: UploadJob) -> None:
+        if not self._transition_to_processing(job):
+            return
+
+        t0 = perf_counter()
+        try:
+            from Paper_RAG.core.main import PipelineAbortedError, process_pdf_pipeline
+
+            _log(
+                "1",
+                "/api/upload-worker",
+                job.request_id,
+                "pipeline_start",
+                "start",
+                paper_id=job.paper_id,
+                filename=job.original_filename,
+                queue_status=self.status(),
+            )
+            result = process_pdf_pipeline(
+                job.source_pdf_path,
+                job.original_filename,
+                should_abort=lambda: self._should_abort(job),
+            )
+            full_md5 = compute_md5(job.source_pdf_path) if os.path.exists(job.source_pdf_path) else None
+            chunk_count = _parse_chunk_count(job.paper_id, full_md5)
+            self._finish_success(job, chunk_count)
+            _log(
+                "1",
+                "/api/upload-worker",
+                job.request_id,
+                "pipeline_done",
+                "done",
+                elapsed_ms=(perf_counter() - t0) * 1000,
+                paper_id=job.paper_id,
+                chunk_count=chunk_count,
+            )
+            logger.info("[%s] pipeline completed chunk_count=%s result=%s", job.paper_id, chunk_count, result)
+        except PipelineAbortedError as exc:
+            logger.info("[%s] pipeline aborted: %s", job.paper_id, exc)
+        except BaseException as exc:
+            logger.exception("[PIPELINE] processing failed paper_id=%s: %s", job.paper_id, exc)
+            _log(
+                "1",
+                "/api/upload-worker",
+                job.request_id,
+                "pipeline_fail",
+                "fail",
+                elapsed_ms=(perf_counter() - t0) * 1000,
+                paper_id=job.paper_id,
+                error_type=type(exc).__name__,
+                error_msg=str(exc),
+            )
+            self._finish_failed(job, exc)
+
+
+UPLOAD_JOB_MANAGER = UploadJobManager(
+    max_workers=PIPELINE_MAX_WORKERS,
+    max_unfinished=UPLOAD_QUEUE_MAXSIZE,
+)
+
 app = FastAPI(title="PaperMiner API")
 
 if RUNTIME_PATHS.mode == "development":
@@ -144,7 +466,7 @@ if RUNTIME_PATHS.mode == "development":
     )
 
 
-# ── 启动指纹日志 ────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鍚姩鎸囩汗鏃ュ織 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 @app.on_event("startup")
 async def _boot_log():
     import platform
@@ -161,24 +483,17 @@ async def _boot_log():
         python_version=platform.python_version(),
     )
 
-    # ── 孤儿任务扫描：服务异常中断时将 processing 状态置为 failed ───────────────
-    registry = load_registry()
-    changed = False
-    for paper_id, paper in registry["papers"].items():
-        if paper.get("status") == "processing":
-            paper["status"] = "failed"
-            paper["error_msg"] = "服务重启，任务中断"
-            changed = True
-        elif paper.get("status") == "deleting":
-            paper["status"] = "delete_failed"
-            paper["error_msg"] = "服务重启，删除中断"
-            changed = True
-    if changed:
-        save_registry(registry)
-        logger.info("[startup] 已将孤儿任务（processing/deleting）全部标记为 failed/delete_failed")
+    UPLOAD_JOB_MANAGER.start()
+    restored = UPLOAD_JOB_MANAGER.restore_unfinished_jobs()
+    logger.info("[startup] upload workers ready; restored_jobs=%s", restored)
 
 
-# ── 检索历史持久化 ───────────────────────────────────────────────────────────────
+@app.on_event("shutdown")
+async def _shutdown_observability():
+    shutdown_langfuse()
+
+
+# 鈹€鈹€ 妫€绱㈠巻鍙叉寔涔呭寲 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 HISTORY_DIR = RUNTIME_PATHS.history_dir
 HISTORY_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -228,13 +543,13 @@ def save_qa_current(body: dict = Body(...)):
     return {"ok": True}
 
 
-# ── 全局单例初始化──────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鍏ㄥ眬鍗曚緥鍒濆鍖栤攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 _searcher = None
 _qa_chain = None
 
 
 def get_searcher():
-    """返回检索器全局单例，延迟初始化（与 main.py 方式一致）。"""
+    """Return the shared retriever instance."""
     global _searcher
     if _searcher is None:
         _searcher = get_retriever(
@@ -246,7 +561,7 @@ def get_searcher():
 
 
 def get_qa_chain():
-    """返回 QA 生成链全局单例，延迟初始化。"""
+    """Return the shared QA chain instance."""
     global _qa_chain
     if _qa_chain is None:
         from Paper_RAG.generation.generation import create_qa_chain
@@ -254,12 +569,12 @@ def get_qa_chain():
     return _qa_chain
 
 
-# ── Pydantic 请求/响应模型──────────────────────────────────────────────────────
+# 鈹€鈹€ Pydantic 璇锋眰/鍝嶅簲妯″瀷鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 class RetrieveRequest(BaseModel):
-    query: str = Field(..., min_length=1, description="搜索文本")
-    top_k: int = Field(default=5, ge=3, le=20, description="返回结果数量")
-    paper_ids: list[str] = Field(default_factory=list, description="指定检索范围的文档 ID 列表")
+    query: str = Field(..., min_length=1, description="鎼滅储鏂囨湰")
+    top_k: int = Field(default=5, ge=3, le=20, description="杩斿洖缁撴灉鏁伴噺")
+    paper_ids: list[str] = Field(default_factory=list, description="鎸囧畾妫€绱㈣寖鍥寸殑鏂囨。 ID 鍒楄〃")
 
 
 class RetrieveResultItem(BaseModel):
@@ -277,9 +592,9 @@ class RetrieveResponse(BaseModel):
 
 
 class AnswerRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="问题文本")
-    paper_ids: list[str] = Field(default_factory=list, description="指定检索范围的 paper_id 列表（MD5前8位）")
-    mode: str = Field(default="qa", description="生成模式：qa=知识问答，opinion=观点搜索引用")
+    question: str = Field(..., min_length=1, description="闂鏂囨湰")
+    paper_ids: list[str] = Field(default_factory=list, description="鎸囧畾妫€绱㈣寖鍥寸殑 paper_id 鍒楄〃锛圡D5鍓?浣嶏級")
+    mode: str = Field(default="qa", description="鐢熸垚妯″紡锛歲a=鐭ヨ瘑闂瓟锛宱pinion=瑙傜偣鎼滅储寮曠敤")
 
 
 class SourceItem(BaseModel):
@@ -404,10 +719,10 @@ class MigrateLegacyRequest(BaseModel):
     overwrite: bool = False
 
 
-# ── 辅助函数─────────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 杈呭姪鍑芥暟鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 def _doc_to_result_item(doc) -> RetrieveResultItem:
-    """将 LangChain Document 转换为 API 响应模型。"""
+    """Endpoint handler."""
     headings = doc.metadata.get("headings", [])
     if isinstance(headings, list):
         path_str = " > ".join(headings)
@@ -417,7 +732,7 @@ def _doc_to_result_item(doc) -> RetrieveResultItem:
     similarity = float(doc.metadata.get("relevance_score", 0.0))
     return RetrieveResultItem(
         id=doc_id,
-        source=doc.metadata.get("source_file", "未知来源"),
+        source=doc.metadata.get("source_file", "鏈煡鏉ユ簮"),
         similarity=round(similarity, 4),
         text=doc.page_content,
         path=path_str,
@@ -455,8 +770,20 @@ def _ensure_runtime_ready(require_api_keys: bool = False) -> None:
     if require_api_keys and not is_configuration_complete():
         raise HTTPException(
             status_code=409,
-            detail="请先在设置页完成 API Key 配置后再使用该功能。",
+            detail="Please configure API keys before using this feature.",
         )
+
+
+def _langfuse_request_identity(http_request: Request) -> tuple[str | None, str | None]:
+    session_id = (
+        http_request.headers.get("X-Langfuse-Session-Id")
+        or http_request.headers.get("X-Session-Id")
+    )
+    user_id = (
+        http_request.headers.get("X-Langfuse-User-Id")
+        or http_request.headers.get("X-User-Id")
+    )
+    return session_id, user_id
 
 
 def _write_env_file(values: dict[str, str | None]) -> None:
@@ -494,11 +821,11 @@ def _validate_deepseek(api_key: str) -> ValidateProviderResult:
         timeout=(10, 20),
     )
     if response.ok:
-        return ValidateProviderResult(configured=True, valid=True, message="DeepSeek API 可用")
+        return ValidateProviderResult(configured=True, valid=True, message="DeepSeek API is available")
     return ValidateProviderResult(
         configured=True,
         valid=False,
-        message=f"DeepSeek 校验失败（HTTP {response.status_code}）",
+        message=f"DeepSeek validation failed (HTTP {response.status_code})",
     )
 
 
@@ -510,11 +837,11 @@ def _validate_zhipu(api_key: str) -> ValidateProviderResult:
         timeout=(10, 30),
     )
     if response.ok:
-        return ValidateProviderResult(configured=True, valid=True, message="智谱 Embedding API 可用")
+        return ValidateProviderResult(configured=True, valid=True, message="Zhipu Embedding API is available")
     return ValidateProviderResult(
         configured=True,
         valid=False,
-        message=f"智谱校验失败（HTTP {response.status_code}）",
+        message=f"Zhipu validation failed (HTTP {response.status_code})",
     )
 
 
@@ -525,21 +852,21 @@ def _validate_siliconflow(api_key: str) -> ValidateProviderResult:
         timeout=(10, 20),
     )
     if response.ok:
-        return ValidateProviderResult(configured=True, valid=True, message="SiliconFlow API 可用")
+        return ValidateProviderResult(configured=True, valid=True, message="SiliconFlow API is available")
     return ValidateProviderResult(
         configured=True,
         valid=False,
-        message=f"SiliconFlow 校验失败（HTTP {response.status_code}）",
+        message=f"SiliconFlow validation failed (HTTP {response.status_code})",
     )
 
 
 def _validate_mineru(api_key: str) -> ValidateProviderResult:
     if not api_key.strip():
-        return ValidateProviderResult(configured=False, valid=None, message="未配置 MinerU API Key")
+        return ValidateProviderResult(configured=False, valid=None, message="MinerU API key is not configured")
     return ValidateProviderResult(
         configured=True,
         valid=None,
-        message="MinerU 已保存。首版未做在线预检，将在首次解析 PDF 时实际验证。",
+        message="MinerU API key is saved and will be validated during PDF parsing.",
     )
 
 
@@ -567,7 +894,7 @@ def _run_api_key_validation(values: ValidateApiKeysRequest) -> ValidateApiKeysRe
             results[provider] = ValidateProviderResult(
                 configured=False,
                 valid=False,
-                message="未配置",
+                message="Not configured",
             )
             continue
         try:
@@ -576,35 +903,35 @@ def _run_api_key_validation(values: ValidateApiKeysRequest) -> ValidateApiKeysRe
             results[provider] = ValidateProviderResult(
                 configured=True,
                 valid=False,
-                message=f"联网校验失败：{type(exc).__name__}",
+                message=f"Network validation failed: {type(exc).__name__}",
             )
         except Exception as exc:
             results[provider] = ValidateProviderResult(
                 configured=True,
                 valid=False,
-                message=f"校验异常：{type(exc).__name__}",
+                message=f"Validation error: {type(exc).__name__}",
             )
 
     return ValidateApiKeysResponse(results=results)
 
 
-# ── 接口实现────────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鎺ュ彛瀹炵幇鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 @app.get("/api/health", response_model=HealthResponse)
 async def health_check():
-    """健康检查，确认服务在线。"""
+    """Return service health."""
     return HealthResponse(status="ok")
 
 
 @app.get("/api/app/bootstrap", response_model=BootstrapResponse)
 async def app_bootstrap():
-    """返回桌面端首启所需的运行时信息。"""
+    """Return app bootstrap data."""
     return _bootstrap_payload()
 
 
 @app.post("/api/app/migrate")
 async def migrate_legacy_state(request: MigrateLegacyRequest):
-    """将仓库旧版 data/.env 导入到桌面运行目录。"""
+    """Endpoint handler."""
     result = import_legacy_state(RUNTIME_PATHS, overwrite=request.overwrite)
     return {
         **result,
@@ -615,7 +942,7 @@ async def migrate_legacy_state(request: MigrateLegacyRequest):
 
 @app.get("/api/settings/status")
 async def settings_status():
-    """返回当前 API Key 配置状态。"""
+    """Endpoint handler."""
     return {
         "configuration_complete": is_configuration_complete(),
         "providers": get_api_key_status(),
@@ -625,7 +952,7 @@ async def settings_status():
 
 @app.post("/api/settings/api-keys")
 async def save_api_keys(request: SaveApiKeysRequest):
-    """保存本地 API Key 配置。"""
+    """Endpoint handler."""
     _write_env_file(request.model_dump())
     ensure_runtime_environment()
     return {
@@ -638,26 +965,16 @@ async def save_api_keys(request: SaveApiKeysRequest):
 
 @app.post("/api/settings/validate", response_model=ValidateApiKeysResponse)
 async def validate_api_keys(request: ValidateApiKeysRequest):
-    """对当前或提交的 API Key 进行在线连通性校验。"""
+    """Endpoint handler."""
     return _run_api_key_validation(request)
 
 
 @app.post("/api/retrieve", response_model=RetrieveResponse)
-async def retrieve(request: RetrieveRequest):
-    """观点搜索：向量检索 + SiliconFlow BGE rerank + LLM 分析。
-
-    Args:
-        request.query: 搜索文本
-        request.top_k: 返回数量（范围 3-20，默认 5）
-
-    Returns:
-        results: 检索结果列表，每项含 id、source、similarity、text、path
-        analysis: LLM 对观点与片段关系的分析结论（opinion 模式）
-        analysis_sources: LLM 引用的证据片段列表
-    """
+async def retrieve(request: RetrieveRequest, http_request: Request):
+    """Endpoint handler."""
     _ensure_runtime_ready(require_api_keys=True)
     if not request.query.strip():
-        raise HTTPException(status_code=422, detail="query 不能为空")
+        raise HTTPException(status_code=422, detail="query 涓嶈兘涓虹┖")
 
     request_id = _gen_request_id()
     t0 = perf_counter()
@@ -666,176 +983,216 @@ async def retrieve(request: RetrieveRequest):
     _log("2", "/api/retrieve", request_id, S_REQUEST_START, "start",
          elapsed_ms=0, query_len=query_len, top_k=request.top_k, paper_ids_count=paper_ids_count)
 
-    try:
-        # ── 在线程池中执行同步检索 + LLM 分析（避免阻塞事件循环）─────────
-        _log("2", "/api/retrieve", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
-        t_retrieve = perf_counter()
+    session_id, user_id = _langfuse_request_identity(http_request)
+    trace_metadata = {
+        "request_id": request_id,
+        "route": "/api/retrieve",
+        "top_k": request.top_k,
+        "paper_ids_count": paper_ids_count,
+    }
 
-        def _sync_retrieve_and_analyze():
-            searcher = get_searcher()
-            used_fallback = False
-            fallback_reason = None
+    with start_observation(
+        "api.retrieve",
+        input_payload={
+            "query": request.query,
+            "top_k": request.top_k,
+            "paper_ids": request.paper_ids,
+        },
+        metadata=trace_metadata,
+        trace_id_seed=request_id,
+        session_id=session_id,
+        user_id=user_id,
+        tags=["api", "retrieve", "rag"],
+    ) as trace_span:
+        try:
+            # 鈹€鈹€ 鍦ㄧ嚎绋嬫睜涓墽琛屽悓姝ユ绱?+ LLM 鍒嗘瀽锛堥伩鍏嶉樆濉炰簨浠跺惊鐜級鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+            _log("2", "/api/retrieve", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
+            t_retrieve = perf_counter()
 
-            try:
-                docs = searcher.retrieve_and_rerank(
-                    request.query,
-                    request.paper_ids if request.paper_ids else None,
-                    rerank_top_n=request.top_k
-                )
-            except Exception as rerank_err:
-                used_fallback = True
-                fallback_reason = _exc_summary(rerank_err)
-                logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
-                docs = searcher.get_retriever().invoke(request.query)
-                if request.paper_ids:
-                    docs = [
-                        doc for doc in docs
-                        if doc.metadata.get("paper_id") in request.paper_ids
-                        or doc.metadata.get("metadata.paper_id") in request.paper_ids
-                    ]
-                docs = docs[:request.top_k]
+            def _sync_retrieve_and_analyze():
+                with start_observation(
+                    "api.retrieve.worker",
+                    metadata=trace_metadata,
+                    trace_id_seed=request_id,
+                    session_id=session_id,
+                    user_id=user_id,
+                    tags=["api", "retrieve", "worker"],
+                ):
+                    searcher = get_searcher()
+                    used_fallback = False
+                    fallback_reason = None
 
-            # ── 相似度过滤：只取 similarity > 0.7 的片段发给 LLM ─────────
-            if used_fallback:
-                docs_for_llm = docs[:5]
-            else:
-                SIMILARITY_THRESHOLD = 0.7
-                high_quality_docs = [
-                    doc for doc in docs
-                    if doc.metadata.get("relevance_score", 0.0) > SIMILARITY_THRESHOLD
-                ]
-                docs_for_llm = high_quality_docs[:5] if len(high_quality_docs) > 5 else high_quality_docs
+                    try:
+                        docs = searcher.retrieve_and_rerank(
+                            request.query,
+                            request.paper_ids if request.paper_ids else None,
+                            rerank_top_n=request.top_k
+                        )
+                    except Exception as rerank_err:
+                        used_fallback = True
+                        fallback_reason = _exc_summary(rerank_err)
+                        logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
+                        with start_observation(
+                            "api.retrieve.vector-fallback",
+                            metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+                        ):
+                            docs = searcher.get_retriever().invoke(request.query)
+                        if request.paper_ids:
+                            docs = [
+                                doc for doc in docs
+                                if doc.metadata.get("paper_id") in request.paper_ids
+                                or doc.metadata.get("metadata.paper_id") in request.paper_ids
+                            ]
+                        docs = docs[:request.top_k]
 
-            # ── LLM 分析 ─────────────────────────────────────────────────
-            t_llm = perf_counter()
-            if not docs_for_llm:
-                raw_analysis = None
-                llm_status = "no_quality_docs"
-            else:
-                try:
-                    raw_analysis = answer_question(
-                        question=request.query,
-                        pre_retrieved_docs=docs_for_llm
-                    )
-                    if raw_analysis and raw_analysis.strip():
-                        llm_status = "done"
+                    # 鈹€鈹€ 鐩镐技搴﹁繃婊わ細鍙彇 similarity > 0.7 鐨勭墖娈靛彂缁?LLM 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+                    if used_fallback:
+                        docs_for_llm = docs[:5]
                     else:
-                        llm_status = "empty"
-                except Exception:
-                    raw_analysis = None
-                    llm_status = "fail"
-            llm_elapsed_ms = (perf_counter() - t_llm) * 1000
+                        SIMILARITY_THRESHOLD = 0.7
+                        high_quality_docs = [
+                            doc for doc in docs
+                            if doc.metadata.get("relevance_score", 0.0) > SIMILARITY_THRESHOLD
+                        ]
+                        docs_for_llm = high_quality_docs[:5] if len(high_quality_docs) > 5 else high_quality_docs
 
-            return {
-                "docs": docs,
-                "used_fallback": used_fallback,
-                "fallback_reason": fallback_reason,
-                "docs_for_llm": docs_for_llm,
-                "raw_analysis": raw_analysis,
-                "llm_status": llm_status,
-                "llm_elapsed_ms": llm_elapsed_ms,
-            }
+                    # 鈹€鈹€ LLM 鍒嗘瀽 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+                    t_llm = perf_counter()
+                    if not docs_for_llm:
+                        raw_analysis = None
+                        llm_status = "no_quality_docs"
+                    else:
+                        try:
+                            raw_analysis = answer_question(
+                                question=request.query,
+                                pre_retrieved_docs=docs_for_llm
+                            )
+                            if raw_analysis and raw_analysis.strip():
+                                llm_status = "done"
+                            else:
+                                llm_status = "empty"
+                        except Exception:
+                            raw_analysis = None
+                            llm_status = "fail"
+                    llm_elapsed_ms = (perf_counter() - t_llm) * 1000
 
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, _sync_retrieve_and_analyze)
+                    return {
+                        "docs": docs,
+                        "used_fallback": used_fallback,
+                        "fallback_reason": fallback_reason,
+                        "docs_for_llm": docs_for_llm,
+                        "raw_analysis": raw_analysis,
+                        "llm_status": llm_status,
+                        "llm_elapsed_ms": llm_elapsed_ms,
+                    }
 
-        docs = result["docs"]
-        used_fallback = result["used_fallback"]
-        fallback_reason = result["fallback_reason"]
-        docs_for_llm = result["docs_for_llm"]
-        raw_analysis = result["raw_analysis"]
-        llm_status = result["llm_status"]
-        llm_elapsed_ms = result["llm_elapsed_ms"]
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, _sync_retrieve_and_analyze)
 
-        docs_count = len(docs)
-        retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
-        _log("2", "/api/retrieve", request_id, S_RETRIEVE_DONE, "done",
-             elapsed_ms=retrieve_elapsed, docs_count=docs_count,
-             used_fallback=used_fallback,
-             fallback_reason=fallback_reason if used_fallback else None)
+            docs = result["docs"]
+            used_fallback = result["used_fallback"]
+            fallback_reason = result["fallback_reason"]
+            docs_for_llm = result["docs_for_llm"]
+            raw_analysis = result["raw_analysis"]
+            llm_status = result["llm_status"]
+            llm_elapsed_ms = result["llm_elapsed_ms"]
 
-        results = [_doc_to_result_item(doc) for doc in docs[: request.top_k]]
+            docs_count = len(docs)
+            retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
+            _log("2", "/api/retrieve", request_id, S_RETRIEVE_DONE, "done",
+                 elapsed_ms=retrieve_elapsed, docs_count=docs_count,
+                 used_fallback=used_fallback,
+                 fallback_reason=fallback_reason if used_fallback else None)
 
-        # ── LLM 响应解析 ────────────────────────────────────────────────────
-        _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_START, "start", elapsed_ms=0)
-        analysis: Optional[str] = None
-        analysis_sources: Optional[list[dict]] = None
+            results = [_doc_to_result_item(doc) for doc in docs[: request.top_k]]
 
-        if llm_status == "no_quality_docs":
-            analysis = (
-                "⚪ 缺乏支撑\n\n"
-                "目前文献库中缺乏与该论点相似的文献片段。"
-                "接下来展示的文献片段与原论点相似系数<0.7，仅供参考。"
+            # 鈹€鈹€ LLM 鍝嶅簲瑙ｆ瀽 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+            _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_START, "start", elapsed_ms=0)
+            analysis: Optional[str] = None
+            analysis_sources: Optional[list[dict]] = None
+
+            if llm_status == "no_quality_docs":
+                analysis = (
+                    "Insufficient supporting evidence.\n\n"
+                    "The current library does not contain highly similar passages. "
+                    "The passages below are shown for reference only."
+                )
+                _log("2", "/api/retrieve", request_id, S_NO_QUALITY_DOCS, "done",
+                     elapsed_ms=0, analysis_len=len(analysis))
+            elif llm_status == "done":
+                _log("2", "/api/retrieve", request_id, S_JSON_PARSE_START, "start", elapsed_ms=0)
+                t_parse = perf_counter()
+                try:
+                    parsed = json.loads(raw_analysis)
+                    analysis = parsed.get("answer", None)
+                    analysis_sources = parsed.get("sources", None)
+                    parse_elapsed = (perf_counter() - t_parse) * 1000
+                    _log("2", "/api/retrieve", request_id, S_JSON_PARSE_DONE, "done",
+                         elapsed_ms=parse_elapsed,
+                         has_analysis=bool(analysis),
+                         analysis_sources_count=len(analysis_sources) if analysis_sources else 0)
+                    _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "done",
+                         elapsed_ms=llm_elapsed_ms, analysis_len=len(raw_analysis))
+                except json.JSONDecodeError as je:
+                    parse_elapsed = (perf_counter() - t_parse) * 1000
+                    llm_status = "parse_fail"
+                    logger.warning(f"[/api/retrieve] LLM 杩斿洖闈?JSON 缁撴灉锛岃烦杩囪В鏋? {je}")
+                    _log("2", "/api/retrieve", request_id, S_JSON_PARSE_FAIL, "fail",
+                         elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
+                         error_msg=_exc_summary(je))
+            elif llm_status == "empty":
+                logger.warning("[/api/retrieve] LLM 杩斿洖绌哄唴瀹癸紝璺宠繃瑙ｆ瀽")
+                _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "empty",
+                     elapsed_ms=llm_elapsed_ms, analysis_len=0)
+            else:  # llm_status == "fail"
+                logger.warning("[/api/retrieve] LLM analysis failed; returning retrieval results")
+                _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "fail",
+                     elapsed_ms=llm_elapsed_ms)
+
+            total_elapsed = (perf_counter() - t0) * 1000
+            _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "done",
+                 elapsed_ms=total_elapsed,
+                 results_count=len(results),
+                 has_analysis=bool(analysis),
+                 analysis_sources_count=len(analysis_sources) if analysis_sources else 0)
+
+            if trace_span is not None:
+                trace_span.update(
+                    output={
+                        "results_count": len(results),
+                        "docs_for_llm_count": len(docs_for_llm),
+                        "has_analysis": bool(analysis),
+                        "analysis_sources_count": len(analysis_sources) if analysis_sources else 0,
+                        "used_fallback": used_fallback,
+                        "llm_status": llm_status,
+                    }
+                )
+
+            return RetrieveResponse(
+                results=results,
+                analysis=analysis,
+                analysis_sources=analysis_sources,
             )
-            _log("2", "/api/retrieve", request_id, S_NO_QUALITY_DOCS, "done",
-                 elapsed_ms=0, analysis_len=len(analysis))
-        elif llm_status == "done":
-            _log("2", "/api/retrieve", request_id, S_JSON_PARSE_START, "start", elapsed_ms=0)
-            t_parse = perf_counter()
-            try:
-                parsed = json.loads(raw_analysis)
-                analysis = parsed.get("answer", None)
-                analysis_sources = parsed.get("sources", None)
-                parse_elapsed = (perf_counter() - t_parse) * 1000
-                _log("2", "/api/retrieve", request_id, S_JSON_PARSE_DONE, "done",
-                     elapsed_ms=parse_elapsed,
-                     has_analysis=bool(analysis),
-                     analysis_sources_count=len(analysis_sources) if analysis_sources else 0)
-                _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "done",
-                     elapsed_ms=llm_elapsed_ms, analysis_len=len(raw_analysis))
-            except json.JSONDecodeError as je:
-                parse_elapsed = (perf_counter() - t_parse) * 1000
-                llm_status = "parse_fail"
-                logger.warning(f"[/api/retrieve] LLM 返回非 JSON 结果，跳过解析: {je}")
-                _log("2", "/api/retrieve", request_id, S_JSON_PARSE_FAIL, "fail",
-                     elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
-                     error_msg=_exc_summary(je))
-        elif llm_status == "empty":
-            logger.warning("[/api/retrieve] LLM 返回空内容，跳过解析")
-            _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "empty",
-                 elapsed_ms=llm_elapsed_ms, analysis_len=0)
-        else:  # llm_status == "fail"
-            logger.warning("[/api/retrieve] LLM 分析调用失败，继续返回检索结果")
-            _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "fail",
-                 elapsed_ms=llm_elapsed_ms)
-
-        total_elapsed = (perf_counter() - t0) * 1000
-        _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "done",
-             elapsed_ms=total_elapsed,
-             results_count=len(results),
-             has_analysis=bool(analysis),
-             analysis_sources_count=len(analysis_sources) if analysis_sources else 0)
-
-        return RetrieveResponse(
-            results=results,
-            analysis=analysis,
-            analysis_sources=analysis_sources,
-        )
-    except Exception as e:
-        total_elapsed = (perf_counter() - t0) * 1000
-        logger.exception(f"[/api/retrieve] 检索异常: {e}")
-        _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "fail",
-             elapsed_ms=total_elapsed, error_type=type(e).__name__,
-             error_msg=_exc_summary(e))
-        raise HTTPException(status_code=500, detail=f"检索失败: {str(e)}")
+        except Exception as e:
+            total_elapsed = (perf_counter() - t0) * 1000
+            logger.exception(f"[/api/retrieve] 妫€绱㈠紓甯? {e}")
+            _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "fail",
+                 elapsed_ms=total_elapsed, error_type=type(e).__name__,
+                 error_msg=_exc_summary(e))
+            if trace_span is not None:
+                trace_span.update(
+                    output={"status": "failed", "error_type": type(e).__name__},
+                    metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
+                )
+            raise HTTPException(status_code=500, detail=f"妫€绱㈠け璐? {str(e)}")
 
 
 @app.post("/api/answer", response_model=AnswerResponse)
-async def answer(request: AnswerRequest):
-    """知识问答/观点搜索引用：基于检索结果生成结构化分析。
-
-    Args:
-        request.question: 问题文本
-        request.paper_ids: 可选，指定检索范围的 paper_id 列表（MD5前8位）
-        request.mode: "qa"=知识问答（使用 QA_PROMPT），"opinion"=观点搜索引用（使用 ANALYST_PROMPT）
-
-    Returns:
-        answer: 分析文本
-        sources: 参考文档片段列表
-    """
+async def answer(request: AnswerRequest, http_request: Request):
+    """Endpoint handler."""
     _ensure_runtime_ready(require_api_keys=True)
     if not request.question.strip():
-        raise HTTPException(status_code=422, detail="question 不能为空")
+        raise HTTPException(status_code=422, detail="question 涓嶈兘涓虹┖")
 
     request_id = _gen_request_id()
     t0 = perf_counter()
@@ -845,157 +1202,219 @@ async def answer(request: AnswerRequest):
     _log("3", "/api/answer", request_id, S_REQUEST_START, "start",
          elapsed_ms=0, mode=mode, question_len=question_len, paper_ids_count=paper_ids_count)
 
-    try:
-        # ── 在线程池中执行同步检索 + 生成（避免阻塞事件循环）─────────
-        _log("3", "/api/answer", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
-        t_retrieve = perf_counter()
+    session_id, user_id = _langfuse_request_identity(http_request)
+    trace_metadata = {
+        "request_id": request_id,
+        "route": "/api/answer",
+        "mode": mode,
+        "paper_ids_count": paper_ids_count,
+    }
 
-        def _sync_search_and_generate():
-            searcher = get_searcher()
-            used_fallback = False
-            fallback_reason = None
+    with start_observation(
+        "api.answer",
+        input_payload={
+            "question": request.question,
+            "mode": request.mode,
+            "paper_ids": request.paper_ids,
+        },
+        metadata=trace_metadata,
+        trace_id_seed=request_id,
+        session_id=session_id,
+        user_id=user_id,
+        tags=["api", "answer", "rag", request.mode],
+    ) as trace_span:
+        try:
+            # 鈹€鈹€ 鍦ㄧ嚎绋嬫睜涓墽琛屽悓姝ユ绱?+ 鐢熸垚锛堥伩鍏嶉樆濉炰簨浠跺惊鐜級鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+            _log("3", "/api/answer", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
+            t_retrieve = perf_counter()
 
-            # ── 检索文档 ──────────────────────────────────────────────
-            if not request.paper_ids:
-                try:
-                    docs = searcher.retrieve_and_rerank(request.question)
-                except Exception as rerank_err:
-                    used_fallback = True
-                    fallback_reason = _exc_summary(rerank_err)
-                    logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
-                    docs = searcher.get_retriever().invoke(request.question)
-            else:
-                try:
-                    docs = searcher.retrieve_and_rerank(request.question, request.paper_ids)
-                except Exception as rerank_err:
-                    used_fallback = True
-                    fallback_reason = _exc_summary(rerank_err)
-                    logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
-                    all_docs = searcher.get_retriever().invoke(request.question)
-                    docs = [
-                        doc for doc in all_docs
-                        if doc.metadata.get("paper_id") in request.paper_ids
-                        or doc.metadata.get("metadata.paper_id") in request.paper_ids
-                    ]
+            def _sync_search_and_generate():
+                with start_observation(
+                    "api.answer.worker",
+                    metadata=trace_metadata,
+                    trace_id_seed=request_id,
+                    session_id=session_id,
+                    user_id=user_id,
+                    tags=["api", "answer", "worker"],
+                ):
+                    searcher = get_searcher()
+                    used_fallback = False
+                    fallback_reason = None
+
+                    # 鈹€鈹€ 妫€绱㈡枃妗?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+                    if not request.paper_ids:
+                        try:
+                            docs = searcher.retrieve_and_rerank(request.question)
+                        except Exception as rerank_err:
+                            used_fallback = True
+                            fallback_reason = _exc_summary(rerank_err)
+                            logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
+                            with start_observation(
+                                "api.answer.vector-fallback",
+                                metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+                            ):
+                                docs = searcher.get_retriever().invoke(request.question)
+                    else:
+                        try:
+                            docs = searcher.retrieve_and_rerank(request.question, request.paper_ids)
+                        except Exception as rerank_err:
+                            used_fallback = True
+                            fallback_reason = _exc_summary(rerank_err)
+                            logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
+                            with start_observation(
+                                "api.answer.vector-fallback",
+                                metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+                            ):
+                                all_docs = searcher.get_retriever().invoke(request.question)
+                            docs = [
+                                doc for doc in all_docs
+                                if doc.metadata.get("paper_id") in request.paper_ids
+                                or doc.metadata.get("metadata.paper_id") in request.paper_ids
+                            ]
+
+                    if not docs:
+                        return {
+                            "docs": [],
+                            "used_fallback": used_fallback,
+                            "fallback_reason": fallback_reason,
+                            "raw_answer": None,
+                            "generate_elapsed_ms": 0,
+                        }
+
+                    # 鈹€鈹€ 鐢熸垚绛旀 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+                    t_generate = perf_counter()
+                    if request.mode == "qa":
+                        chain = get_qa_chain()
+                        raw_answer = invoke_langchain_runnable(
+                            chain,
+                            {"documents": docs, "question": request.question},
+                            run_name="legal-rag-qa-generation",
+                            session_id=session_id,
+                            user_id=user_id,
+                            tags=["rag", "generation", "qa"],
+                            metadata={
+                                "request_id": request_id,
+                                "documents_count": len(docs),
+                                "mode": request.mode,
+                            },
+                        )
+                    else:
+                        raw_answer = answer_question(request.question, pre_retrieved_docs=docs)
+                    generate_elapsed_ms = (perf_counter() - t_generate) * 1000
+
+                    return {
+                        "docs": docs,
+                        "used_fallback": used_fallback,
+                        "fallback_reason": fallback_reason,
+                        "raw_answer": raw_answer,
+                        "generate_elapsed_ms": generate_elapsed_ms,
+                    }
+
+            loop = asyncio.get_running_loop()
+            result = await loop.run_in_executor(None, _sync_search_and_generate)
+
+            docs = result["docs"]
+            used_fallback = result["used_fallback"]
+            fallback_reason = result["fallback_reason"]
+            raw_answer = result["raw_answer"]
+            generate_elapsed_ms = result["generate_elapsed_ms"]
+
+            docs_count = len(docs)
+            retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
+            _log("3", "/api/answer", request_id, S_RETRIEVE_DONE, "done",
+                 elapsed_ms=retrieve_elapsed, docs_count=docs_count,
+                 used_fallback=used_fallback,
+                 fallback_reason=fallback_reason if used_fallback else None)
 
             if not docs:
-                return {
-                    "docs": [],
-                    "used_fallback": used_fallback,
-                    "fallback_reason": fallback_reason,
-                    "raw_answer": None,
-                    "generate_elapsed_ms": 0,
-                }
-
-            # ── 生成答案 ──────────────────────────────────────────────
-            t_generate = perf_counter()
-            if request.mode == "qa":
-                chain = get_qa_chain()
-                raw_answer = chain.invoke({"documents": docs, "question": request.question})
-            else:
-                raw_answer = answer_question(request.question, pre_retrieved_docs=docs)
-            generate_elapsed_ms = (perf_counter() - t_generate) * 1000
-
-            return {
-                "docs": docs,
-                "used_fallback": used_fallback,
-                "fallback_reason": fallback_reason,
-                "raw_answer": raw_answer,
-                "generate_elapsed_ms": generate_elapsed_ms,
-            }
-
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, _sync_search_and_generate)
-
-        docs = result["docs"]
-        used_fallback = result["used_fallback"]
-        fallback_reason = result["fallback_reason"]
-        raw_answer = result["raw_answer"]
-        generate_elapsed_ms = result["generate_elapsed_ms"]
-
-        docs_count = len(docs)
-        retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
-        _log("3", "/api/answer", request_id, S_RETRIEVE_DONE, "done",
-             elapsed_ms=retrieve_elapsed, docs_count=docs_count,
-             used_fallback=used_fallback,
-             fallback_reason=fallback_reason if used_fallback else None)
-
-        if not docs:
-            total_elapsed = (perf_counter() - t0) * 1000
-            _log("3", "/api/answer", request_id, S_EMPTY_RETURN, "done",
-                 elapsed_ms=total_elapsed, reason="no_docs")
-            _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
-                 elapsed_ms=total_elapsed, answer_len=0, sources_count=0)
-            return AnswerResponse(
-                answer="当前文献库中缺乏回答该问题的相关内容。",
-                sources=[],
-            )
-
-        # ── 生成后日志 ────────────────────────────────────────────────────
-        generate_stage_start = S_QA_GENERATE_START if request.mode == "qa" else S_OPINION_GENERATE_START
-        generate_stage_done = S_QA_GENERATE_DONE if request.mode == "qa" else S_OPINION_GENERATE_DONE
-        _log("3", "/api/answer", request_id, generate_stage_start, "start", elapsed_ms=0)
-        _log("3", "/api/answer", request_id, generate_stage_done, "done",
-             elapsed_ms=generate_elapsed_ms,
-             raw_answer_len=len(raw_answer) if raw_answer else 0)
-
-        # ── 解析 LLM 返回的 JSON ────────────────────────────────────────────
-        _log("3", "/api/answer", request_id, S_JSON_PARSE_START, "start", elapsed_ms=0)
-        t_parse = perf_counter()
-        answer_text = raw_answer
-        sources: list[SourceItem] = []
-        try:
-            parsed = json.loads(raw_answer)
-            answer_text = parsed.get("answer", raw_answer)
-            sources = [
-                SourceItem(
-                    file=s.get("file", ""),
-                    path=s.get("path", ""),
-                    excerpt=s.get("excerpt", ""),
+                total_elapsed = (perf_counter() - t0) * 1000
+                _log("3", "/api/answer", request_id, S_EMPTY_RETURN, "done",
+                     elapsed_ms=total_elapsed, reason="no_docs")
+                _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
+                     elapsed_ms=total_elapsed, answer_len=0, sources_count=0)
+                if trace_span is not None:
+                    trace_span.update(output={"status": "empty", "docs_count": 0})
+                return AnswerResponse(
+                    answer="The current document library does not contain enough relevant content to answer this question.",
+                    sources=[],
                 )
-                for s in parsed.get("sources", [])
-            ]
-            parse_elapsed = (perf_counter() - t_parse) * 1000
-            _log("3", "/api/answer", request_id, S_JSON_PARSE_DONE, "done",
-                 elapsed_ms=parse_elapsed,
+
+            # 鈹€鈹€ 鐢熸垚鍚庢棩蹇?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+            generate_stage_start = S_QA_GENERATE_START if request.mode == "qa" else S_OPINION_GENERATE_START
+            generate_stage_done = S_QA_GENERATE_DONE if request.mode == "qa" else S_OPINION_GENERATE_DONE
+            _log("3", "/api/answer", request_id, generate_stage_start, "start", elapsed_ms=0)
+            _log("3", "/api/answer", request_id, generate_stage_done, "done",
+                 elapsed_ms=generate_elapsed_ms,
+                 raw_answer_len=len(raw_answer) if raw_answer else 0)
+
+            # 鈹€鈹€ 瑙ｆ瀽 LLM 杩斿洖鐨?JSON 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
+            _log("3", "/api/answer", request_id, S_JSON_PARSE_START, "start", elapsed_ms=0)
+            t_parse = perf_counter()
+            answer_text = raw_answer
+            sources: list[SourceItem] = []
+            try:
+                parsed = json.loads(raw_answer)
+                answer_text = parsed.get("answer", raw_answer)
+                sources = [
+                    SourceItem(
+                        file=s.get("file", ""),
+                        path=s.get("path", ""),
+                        excerpt=s.get("excerpt", ""),
+                    )
+                    for s in parsed.get("sources", [])
+                ]
+                parse_elapsed = (perf_counter() - t_parse) * 1000
+                _log("3", "/api/answer", request_id, S_JSON_PARSE_DONE, "done",
+                     elapsed_ms=parse_elapsed,
+                     answer_len=len(answer_text),
+                     sources_count=len(sources))
+            except json.JSONDecodeError as je:
+                parse_elapsed = (perf_counter() - t_parse) * 1000
+                logger.warning(f"[/api/answer] JSON 瑙ｆ瀽澶辫触锛屽師濮嬭緭鍑猴細{raw_answer[:500]}")
+                _log("3", "/api/answer", request_id, S_JSON_PARSE_FAIL, "fail",
+                     elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
+                     error_msg=_exc_summary(je))
+                answer_text = raw_answer
+                sources = []
+
+            total_elapsed = (perf_counter() - t0) * 1000
+            _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
+                 elapsed_ms=total_elapsed,
                  answer_len=len(answer_text),
                  sources_count=len(sources))
-        except json.JSONDecodeError as je:
-            parse_elapsed = (perf_counter() - t_parse) * 1000
-            logger.warning(f"[/api/answer] JSON 解析失败，原始输出：{raw_answer[:500]}")
-            _log("3", "/api/answer", request_id, S_JSON_PARSE_FAIL, "fail",
-                 elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
-                 error_msg=_exc_summary(je))
-            answer_text = raw_answer
-            sources = []
 
-        total_elapsed = (perf_counter() - t0) * 1000
-        _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
-             elapsed_ms=total_elapsed,
-             answer_len=len(answer_text),
-             sources_count=len(sources))
+            if trace_span is not None:
+                trace_span.update(
+                    output={
+                        "status": "completed",
+                        "docs_count": len(docs),
+                        "used_fallback": used_fallback,
+                        "answer_length": len(answer_text),
+                        "sources_count": len(sources),
+                    }
+                )
 
-        return AnswerResponse(answer=answer_text, sources=sources)
+            return AnswerResponse(answer=answer_text, sources=sources)
 
-    except Exception as e:
-        total_elapsed = (perf_counter() - t0) * 1000
-        logger.exception(f"[/api/answer] 生成异常: {e}")
-        _log("3", "/api/answer", request_id, S_REQUEST_DONE, "fail",
-             elapsed_ms=total_elapsed, error_type=type(e).__name__,
-             error_msg=_exc_summary(e))
-        raise HTTPException(status_code=500, detail=f"生成失败: {str(e)}")
+        except Exception as e:
+            total_elapsed = (perf_counter() - t0) * 1000
+            logger.exception(f"[/api/answer] 鐢熸垚寮傚父: {e}")
+            _log("3", "/api/answer", request_id, S_REQUEST_DONE, "fail",
+                 elapsed_ms=total_elapsed, error_type=type(e).__name__,
+                 error_msg=_exc_summary(e))
+            if trace_span is not None:
+                trace_span.update(
+                    output={"status": "failed", "error_type": type(e).__name__},
+                    metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
+                )
+            raise HTTPException(status_code=500, detail=f"鐢熸垚澶辫触: {str(e)}")
 
 
-# ── 文档库接口 ────────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏂囨。搴撴帴鍙?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 @app.get("/api/documents", response_model=DocumentLibraryResponse)
 async def list_documents():
-    """获取文档库列表：文件夹树和文档记录。
-
-    Returns:
-        folders: 文件夹层级结构（来自 get_folder_tree）
-        documents: 文档记录列表（含 id、title、addedDate、status、folder_id）
-    """
+    """Endpoint handler."""
     try:
         registry = load_registry()
         folders = get_folder_tree()
@@ -1006,9 +1425,11 @@ async def list_documents():
             if info.get("status") in ("deleted",):
                 continue
             reg_status = info.get("status", "unknown")
-            # 状态映射：registry 状态 → 前端状态
+            # 鐘舵€佹槧灏勶細registry 鐘舵€?鈫?鍓嶇鐘舵€?
             if reg_status == "completed":
                 status = "ready"
+            elif reg_status == "queued":
+                status = "queued"
             elif reg_status in ("pending", "processing"):
                 status = "processing"
             elif reg_status == "failed":
@@ -1016,7 +1437,7 @@ async def list_documents():
             else:
                 status = reg_status
 
-            # 时间格式化为 YYYY-MM-DD
+            # 鏃堕棿鏍煎紡鍖栦负 YYYY-MM-DD
             registered_at = info.get("registered_at", "")
             if registered_at:
                 try:
@@ -1028,8 +1449,8 @@ async def list_documents():
             else:
                 added_date = ""
 
-            # 去掉 .pdf 后缀作为标题
-            title = info.get("original_filename", "未知文件")
+            # 鍘绘帀 .pdf 鍚庣紑浣滀负鏍囬
+            title = info.get("original_filename", "鏈煡鏂囦欢")
             if title.lower().endswith(".pdf"):
                 title = title[:-4]
 
@@ -1046,225 +1467,163 @@ async def list_documents():
         return DocumentLibraryResponse(folders=folders, documents=documents)
 
     except Exception as e:
-        logger.exception(f"[/api/documents] 获取文档列表异常: {e}")
-        raise HTTPException(status_code=500, detail=f"获取文档列表失败: {str(e)}")
+        logger.exception(f"[/api/documents] 鑾峰彇鏂囨。鍒楄〃寮傚父: {e}")
+        raise HTTPException(status_code=500, detail=f"鑾峰彇鏂囨。鍒楄〃澶辫触: {str(e)}")
 
 
 @app.post("/api/upload", response_model=UploadResponse)
 async def upload_pdf(file: UploadFile = File(...)):
-    """上传 PDF 文件并异步处理。
-
-    Args:
-        file: 上传的 PDF 文件（multipart/form-data，字段名 file）
-
-    Returns:
-        status: "processing"
-        paper_id: 预分配的 paper_id
-    """
+    """Accept a PDF upload, persist it, register it as queued, and enqueue it."""
     _ensure_runtime_ready(require_api_keys=True)
     request_id = _gen_request_id()
     t0 = perf_counter()
     if not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=422, detail="仅支持 PDF 文件")
+        raise HTTPException(status_code=422, detail="Only PDF files are supported")
 
+    tmp_path = None
     try:
-        # 写入临时文件
-        _log("1", "/api/upload", request_id, "upload_request_start", "start",
-             elapsed_ms=0, filename=file.filename)
+        _log(
+            "1",
+            "/api/upload",
+            request_id,
+            "upload_request_start",
+            "start",
+            elapsed_ms=0,
+            filename=file.filename,
+        )
         tmp = tempfile.NamedTemporaryFile(suffix=".pdf", delete=False)
         tmp_path = tmp.name
         content = await file.read()
         tmp.write(content)
         tmp.close()
 
-        # 计算 paper_id（MD5 前8位）
         full_md5 = compute_md5(tmp_path)
         paper_id = full_md5[:8]
-        _log("1", "/api/upload", request_id, "upload_received", "done",
-             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-             filename=file.filename, size_bytes=len(content))
-
-        # 持久化源 PDF（独立于流水线，失败重试时使用）
         source_pdf_path = str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
-        os.makedirs(os.path.dirname(source_pdf_path), exist_ok=True)
-        shutil.copy2(tmp_path, source_pdf_path)
+        _log(
+            "1",
+            "/api/upload",
+            request_id,
+            "upload_received",
+            "done",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            paper_id=paper_id,
+            filename=file.filename,
+            size_bytes=len(content),
+        )
 
-        # 预注册前检查现有记录
-        from Paper_RAG.registry.paper_registry import load_registry, save_registry, update_paper_status
         from Paper_RAG.registry.md5_records import load_md5_records
-        registry = load_registry()
-        papers = registry.get("papers", {})
-        existing = papers.get(paper_id)
 
-        # 1. completed → 直接返回，不覆盖任何元数据
-        if existing and existing.get("status") == "completed":
-            logger.info(f"[{paper_id}] 文档已完成，跳过重复上传")
-            return UploadResponse(status="completed", paper_id=paper_id)
+        with UPLOAD_JOB_MANAGER.lock:
+            registry = load_registry()
+            papers = registry.setdefault("papers", {})
+            existing = papers.get(paper_id)
+            existing_status = existing.get("status") if existing else None
 
-        # 2. processing → 直接返回，避免并发覆盖
-        if existing and existing.get("status") == "processing":
-            logger.info(f"[{paper_id}] 文档正在处理中，跳过重复上传")
-            return UploadResponse(status="processing", paper_id=paper_id)
+            if existing_status == "completed":
+                logger.info("[%s] upload skipped: already completed", paper_id)
+                return UploadResponse(status="ready", paper_id=paper_id)
 
-        # 3. 兜底：检查 md5_records 是否已完成（registry 可能不同步的极端情况）
-        md5_records = load_md5_records()
-        if full_md5 in md5_records:
-            update_paper_status(paper_id, "completed",
-                chunk_count=md5_records[full_md5].get("chunk_count", 0))
-            logger.info(f"[{paper_id}] md5_records 已存在，同步 registry 为 completed")
-            return UploadResponse(status="completed", paper_id=paper_id)
+            if existing_status in ("queued", "processing"):
+                logger.info("[%s] upload skipped: already %s", paper_id, existing_status)
+                return UploadResponse(status=existing_status, paper_id=paper_id)
 
-        # 4. 注册/重新注册（failed/delete_failed 或新文档，保留已有 folder_id）
-        folder_id = existing.get("folder_id", "uncategorized") if existing else "uncategorized"
-        papers[paper_id] = {
-            "paper_id": paper_id,
-            "original_filename": file.filename,
-            "pdf_path": source_pdf_path,
-            "local_dir": str(RUNTIME_PATHS.papers_dir / paper_id),
-            "status": "processing",
-            "chunk_count": 0,
-            "registered_at": __import__("datetime").datetime.utcnow().isoformat(),
-            "completed_at": None,
-            "error_msg": None,
-            "folder_id": folder_id,
-        }
-        save_registry(registry)
-        logger.info(f"[{paper_id}] 上传已接收，状态=processing，文件={file.filename}，大小={len(content)} bytes")
+            md5_records = load_md5_records()
+            if full_md5 in md5_records:
+                folder_id = existing.get("folder_id", "uncategorized") if existing else "uncategorized"
+                papers[paper_id] = {
+                    "paper_id": paper_id,
+                    "original_filename": file.filename,
+                    "pdf_path": source_pdf_path,
+                    "local_dir": str(RUNTIME_PATHS.papers_dir / paper_id),
+                    "status": "completed",
+                    "chunk_count": md5_records[full_md5].get("chunk_count", 0),
+                    "registered_at": existing.get("registered_at", _utc_now_iso()) if existing else _utc_now_iso(),
+                    "completed_at": _utc_now_iso(),
+                    "error_msg": None,
+                    "folder_id": folder_id,
+                }
+                save_registry(registry)
+                logger.info("[%s] upload matched md5_records; marked completed", paper_id)
+                return UploadResponse(status="ready", paper_id=paper_id)
 
-        # 异步执行处理管道
-        def run_pipeline():
-            try:
-                from Paper_RAG.core.main import process_pdf_pipeline, PipelineAbortedError
-                from Paper_RAG.registry.md5_records import load_md5_records
-                import re
+            if not UPLOAD_JOB_MANAGER.has_capacity_locked(registry):
+                status = UPLOAD_JOB_MANAGER.status()
+                logger.warning("[upload-queue] full; rejecting paper_id=%s status=%s", paper_id, status)
+                raise HTTPException(
+                    status_code=429,
+                    detail="Upload queue is full. Please retry later.",
+                )
 
-                logger.info(f"[{paper_id}] 开始异步处理: {file.filename}")
+            os.makedirs(os.path.dirname(source_pdf_path), exist_ok=True)
+            shutil.copy2(tmp_path, source_pdf_path)
 
-                # 取消检查闭包：paper 不存在或状态为 deleting 时停止
-                def should_abort():
-                    try:
-                        reg = load_registry()
-                        papers = reg.get("papers", {})
-                        if paper_id not in papers:
-                            logger.info(f"[{paper_id}] abort: 记录已不存在")
-                            return True
-                        status = papers[paper_id].get("status", "")
-                        if status in ("deleting",):
-                            logger.info(f"[{paper_id}] abort: 状态为 {status}")
-                            return True
-                        return False
-                    except Exception:
-                        return False
+            folder_id = existing.get("folder_id", "uncategorized") if existing else "uncategorized"
+            task_token = str(uuid.uuid4())
+            papers[paper_id] = {
+                "paper_id": paper_id,
+                "original_filename": file.filename,
+                "pdf_path": source_pdf_path,
+                "local_dir": str(RUNTIME_PATHS.papers_dir / paper_id),
+                "status": "queued",
+                "chunk_count": 0,
+                "registered_at": existing.get("registered_at", _utc_now_iso()) if existing else _utc_now_iso(),
+                "completed_at": None,
+                "error_msg": None,
+                "folder_id": folder_id,
+                "task_token": task_token,
+                "queued_at": _utc_now_iso(),
+            }
+            UPLOAD_JOB_MANAGER.submit_locked(
+                UploadJob(
+                    paper_id=paper_id,
+                    source_pdf_path=source_pdf_path,
+                    original_filename=file.filename,
+                    task_token=task_token,
+                    request_id=request_id,
+                    queued_at=perf_counter(),
+                )
+            )
+            save_registry(registry)
 
-                # 管道启动前二次去重（覆盖两并发上传间 pipeline 末尾写入 md5 的窄窗口）
-                md5_records = load_md5_records()
-                if full_md5 in md5_records:
-                    logger.info(f"[{paper_id}] pipeline 启动时检测到 md5 已存在，跳过处理")
-                    reg = load_registry()
-                    if paper_id in reg.get("papers", {}):
-                        record = md5_records[full_md5]
-                        update_paper_status(paper_id, "completed",
-                            chunk_count=record.get("chunk_count", 0))
-                    return
+        _log(
+            "1",
+            "/api/upload",
+            request_id,
+            "upload_queued",
+            "done",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            paper_id=paper_id,
+            queue_status=UPLOAD_JOB_MANAGER.status(),
+        )
+        logger.info("[%s] upload queued filename=%s size=%s", paper_id, file.filename, len(content))
+        return UploadResponse(status="queued", paper_id=paper_id)
 
-                _log("1", "/api/upload", request_id, "pipeline_start", "start",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     filename=file.filename)
-                result = process_pdf_pipeline(tmp_path, file.filename, should_abort=should_abort)
-
-                # 检查是否因删除而中止
-                if "检测到删除请求" in result:
-                    logger.info(f"[{paper_id}] 处理已中止（并发删除）: {result}")
-                    return
-
-                # 从返回字符串解析 chunk 数量，格式："成功处理：xxx.pdf，生成 N 个 chunks"
-                match = re.search(r"生成 (\d+) 个 chunks", result)
-                if match:
-                    chunk_count = int(match.group(1))
-                elif "文档已存在" in result or "已跳过处理" in result:
-                    # 去重跳过场景：从 md5_records 回填历史 chunk_count，避免写成 completed+0
-                    chunk_count = 0
-                    try:
-                        md5_records_path = os.path.join(DATA_DIR, "md5_records.json")
-                        if os.path.exists(md5_records_path):
-                            with open(md5_records_path, "r", encoding="utf-8") as f:
-                                md5_records = json.load(f)
-                            for recorded_md5, meta in md5_records.items():
-                                if recorded_md5.startswith(paper_id):
-                                    chunk_count = int(meta.get("chunk_count", 0) or 0)
-                                    break
-                    except Exception:
-                        pass
-                else:
-                    chunk_count = 0
-
-                # 双重检查：回写 completed 前再次确认未被删除
-                try:
-                    reg = load_registry()
-                    papers = reg.get("papers", {})
-                    if paper_id not in papers:
-                        logger.info(f"[{paper_id}] completed 回写跳过：记录已不存在")
-                        return
-                    if papers[paper_id].get("status") == "deleting":
-                        logger.info(f"[{paper_id}] completed 回写跳过：状态为 deleting")
-                        return
-                except Exception:
-                    return
-
-                update_paper_status(paper_id, "completed", chunk_count=chunk_count)
-                _log("1", "/api/upload", request_id, "pipeline_done", "done",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     chunk_count=chunk_count)
-                logger.info(f"[{paper_id}] 处理完成，chunk_count={chunk_count}")
-            except PipelineAbortedError as e:
-                logger.info(f"[{paper_id}] 处理中止（PipelineAbortedError）: {e}")
-            except BaseException as e:
-                logger.exception(f"[PIPELINE] processing failed {paper_id}: {e}")
-                _log("1", "/api/upload", request_id, "pipeline_fail", "fail",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     error_type=type(e).__name__, error_msg=str(e))
-                # failed 回写前同样检查删除状态
-                try:
-                    reg = load_registry()
-                    papers = reg.get("papers", {})
-                    if paper_id not in papers:
-                        logger.info(f"[{paper_id}] failed 回写跳过：记录已不存在")
-                        return
-                    if papers[paper_id].get("status") == "deleting":
-                        logger.info(f"[{paper_id}] failed 回写跳过：状态为 deleting")
-                        return
-                except Exception:
-                    return
-                update_paper_status(paper_id, "failed", error_msg=str(e))
-            finally:
-                if os.path.exists(tmp_path):
-                    os.unlink(tmp_path)
-
-        threading.Thread(target=run_pipeline, daemon=True).start()
-
-        return UploadResponse(status="processing", paper_id=paper_id)
-
+    except HTTPException:
+        raise
     except Exception as e:
-        _log("1", "/api/upload", request_id, "upload_request_fail", "fail",
-             elapsed_ms=(perf_counter() - t0) * 1000,
-             error_type=type(e).__name__, error_msg=str(e))
-        logger.exception(f"[/api/upload] 处理异常: {e}")
-        raise HTTPException(status_code=500, detail=f"PDF 处理失败: {str(e)}")
+        _log(
+            "1",
+            "/api/upload",
+            request_id,
+            "upload_request_fail",
+            "fail",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            error_type=type(e).__name__,
+            error_msg=str(e),
+        )
+        logger.exception("[/api/upload] failed: %s", e)
+        raise HTTPException(status_code=500, detail=f"PDF processing failed: {str(e)}")
+    finally:
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
-# ── 文件夹管理接口 ────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏂囦欢澶圭鐞嗘帴鍙?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 @app.post("/api/folders", response_model=FolderNode)
 async def api_create_folder(request: CreateFolderRequest):
-    """新建文件夹。
-
-    Args:
-        request.name: 文件夹名称
-        request.parent_id: 父文件夹 ID，可选
-
-    Returns:
-        新建的 folder 对象
-    """
+    """Endpoint handler."""
     try:
         folder = create_folder(request.name, request.parent_id)
         return FolderNode(
@@ -1275,24 +1634,24 @@ async def api_create_folder(request: CreateFolderRequest):
             children=[],
         )
     except Exception as e:
-        logger.exception(f"[/api/folders POST] 创建文件夹异常: {e}")
+        logger.exception(f"[/api/folders POST] 鍒涘缓鏂囦欢澶瑰紓甯? {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.patch("/api/folders/{folder_id}", response_model=FolderNode)
 async def api_rename_folder(folder_id: str, request: RenameFolderRequest):
-    """重命名文件夹。
+    """閲嶅懡鍚嶆枃浠跺す銆?
 
     Args:
-        folder_id: 文件夹 ID
-        request.name: 新名称
+        folder_id: 鏂囦欢澶?ID
+        request.name: 鏂板悕绉?
 
     Returns:
-        更新后的 folder 对象
+        鏇存柊鍚庣殑 folder 瀵硅薄
 
     Raises:
-        400: 尝试重命名系统文件夹
-        404: 文件夹不存在
+        400: 灏濊瘯閲嶅懡鍚嶇郴缁熸枃浠跺す
+        404: 鏂囦欢澶逛笉瀛樺湪
     """
     try:
         folder = rename_folder(folder_id, request.name)
@@ -1308,23 +1667,13 @@ async def api_rename_folder(folder_id: str, request: RenameFolderRequest):
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/folders/{folder_id} PATCH] 重命名异常: {e}")
+        logger.exception(f"[/api/folders/{folder_id} PATCH] 閲嶅懡鍚嶅紓甯? {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.delete("/api/folders/{folder_id}", response_model=DeleteFolderResponse)
 async def api_delete_folder(folder_id: str):
-    """删除文件夹。
-
-    Args:
-        folder_id: 文件夹 ID
-
-    Returns:
-        {"deleted_folders": [...], "moved_papers": [...]}
-
-    Raises:
-        400: 尝试删除系统文件夹
-    """
+    """Endpoint handler."""
     try:
         result = delete_folder(folder_id)
         return DeleteFolderResponse(
@@ -1334,25 +1683,25 @@ async def api_delete_folder(folder_id: str):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/folders/{folder_id} DELETE] 删除异常: {e}")
+        logger.exception(f"[/api/folders/{folder_id} DELETE] 鍒犻櫎寮傚父: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# ── 文档管理接口 ──────────────────────────────────────────────────────────────
+# 鈹€鈹€ 鏂囨。绠＄悊鎺ュ彛 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 @app.patch("/api/documents/{paper_id}/folder")
 async def api_move_paper(paper_id: str, request: MovePaperRequest):
-    """将文档移入指定文件夹。
+    """灏嗘枃妗ｇЩ鍏ユ寚瀹氭枃浠跺す銆?
 
     Args:
-        paper_id: 文档 ID
-        request.folder_id: 目标文件夹 ID
+        paper_id: 鏂囨。 ID
+        request.folder_id: 鐩爣鏂囦欢澶?ID
 
     Returns:
-        更新后的 paper 对象
+        鏇存柊鍚庣殑 paper 瀵硅薄
 
     Raises:
-        404: paper_id 或 folder_id 不存在
+        404: paper_id 鎴?folder_id 涓嶅瓨鍦?
     """
     try:
         paper = move_paper_to_folder(paper_id, request.folder_id)
@@ -1362,7 +1711,7 @@ async def api_move_paper(paper_id: str, request: MovePaperRequest):
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/documents/{paper_id}/folder PATCH] 移动文档异常: {e}")
+        logger.exception(f"[/api/documents/{paper_id}/folder PATCH] 绉诲姩鏂囨。寮傚父: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1374,10 +1723,10 @@ class BatchDeleteRequest(PydanticBaseModel):
 
 @app.delete("/api/documents/batch")
 async def api_delete_documents_batch(request: BatchDeleteRequest):
-    """批量删除文档。
+    """鎵归噺鍒犻櫎鏂囨。銆?
 
     Args:
-        paper_ids: 要删除的文档 ID 列表
+        paper_ids: 瑕佸垹闄ょ殑鏂囨。 ID 鍒楄〃
 
     Returns:
         {"deleted": [...], "failed": [...]}
@@ -1386,23 +1735,24 @@ async def api_delete_documents_batch(request: BatchDeleteRequest):
     failed: list[dict] = []
     for paper_id in request.paper_ids:
         try:
-            registry = load_registry()
-            papers = registry.get("papers", {})
-            if paper_id not in papers:
-                failed.append({"paper_id": paper_id, "reason": "not found"})
-                continue
-            current_status = papers[paper_id].get("status", "")
-            if current_status == "processing":
-                papers[paper_id]["status"] = "deleting"
-                save_registry(registry)
-            result = delete_single_paper(paper_id, registry)
-            if result["status"] == "completed":
-                if paper_id in registry.get("papers", {}):
-                    del registry["papers"][paper_id]
+            with get_paper_lock(paper_id):
+                registry = load_registry()
+                papers = registry.get("papers", {})
+                if paper_id not in papers:
+                    failed.append({"paper_id": paper_id, "reason": "not found"})
+                    continue
+                current_status = papers[paper_id].get("status", "")
+                if current_status in ("queued", "processing"):
+                    papers[paper_id]["status"] = "deleting"
                     save_registry(registry)
-                deleted.append(paper_id)
-            else:
-                failed.append({"paper_id": paper_id, "reason": result.get("detail", result["status"])})
+                result = delete_single_paper(paper_id, registry)
+                if result["status"] == "completed":
+                    if paper_id in registry.get("papers", {}):
+                        del registry["papers"][paper_id]
+                        save_registry(registry)
+                    deleted.append(paper_id)
+                else:
+                    failed.append({"paper_id": paper_id, "reason": result.get("detail", result["status"])})
         except Exception as e:
             failed.append({"paper_id": paper_id, "reason": str(e)})
     return {"deleted": deleted, "failed": failed}
@@ -1410,222 +1760,197 @@ async def api_delete_documents_batch(request: BatchDeleteRequest):
 
 @app.delete("/api/documents/{paper_id}", response_model=DeleteDocumentResponse)
 async def api_delete_document(paper_id: str):
-    """删除文档。
+    """鍒犻櫎鏂囨。銆?
 
     Args:
-        paper_id: 文档 ID
+        paper_id: 鏂囨。 ID
 
     Returns:
         DeleteDocumentResponse with real cleanup status
     """
     try:
-        registry = load_registry()
+        with get_paper_lock(paper_id):
+            registry = load_registry()
 
-        # 检查 paper 是否存在
-        papers = registry.get("papers", {})
-        if paper_id not in papers:
-            raise HTTPException(
-                status_code=404,
-                detail=f"文档 {paper_id} 不存在"
-            )
+            # 妫€鏌?paper 鏄惁瀛樺湪
+            papers = registry.get("papers", {})
+            if paper_id not in papers:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Document {paper_id} not found",
+                )
 
-        # 若当前状态为 processing，先置为 deleting，通知后台线程停止
-        current_status = papers[paper_id].get("status", "")
-        if current_status == "processing":
-            papers[paper_id]["status"] = "deleting"
-            save_registry(registry)
-            logger.info(f"[{paper_id}] 删除接口：已将状态从 processing 改为 deleting")
-
-        result = delete_single_paper(paper_id, registry)
-
-        # 仅在 completed 时才从 registry 硬删除
-        if result["status"] == "completed":
-            if paper_id in registry.get("papers", {}):
-                del registry["papers"][paper_id]
+            # 鑻ュ綋鍓嶇姸鎬佷负 processing锛屽厛缃负 deleting锛岄€氱煡鍚庡彴绾跨▼鍋滄
+            current_status = papers[paper_id].get("status", "")
+            if current_status in ("queued", "processing"):
+                papers[paper_id]["status"] = "deleting"
                 save_registry(registry)
-            return DeleteDocumentResponse(
-                status="deleted",
-                delete_status="completed",
-                detail=result.get("detail", ""),
-                paper_id=result.get("paper_id"),
-                filename=result.get("filename"),
-                vectors_before=result.get("vectors_before"),
-                vectors_after=result.get("vectors_after"),
-                local_deleted=result.get("local_deleted"),
-            )
+                logger.info("[%s] delete requested: status %s -> deleting", paper_id, current_status)
 
-        # partial 或 failed：不硬删除，返回失败语义
+            result = delete_single_paper(paper_id, registry)
+
+            # 浠呭湪 completed 鏃舵墠浠?registry 纭垹闄?
+            if result["status"] == "completed":
+                if paper_id in registry.get("papers", {}):
+                    del registry["papers"][paper_id]
+                    save_registry(registry)
+                return DeleteDocumentResponse(
+                    status="deleted",
+                    delete_status="completed",
+                    detail=result.get("detail", ""),
+                    paper_id=result.get("paper_id"),
+                    filename=result.get("filename"),
+                    vectors_before=result.get("vectors_before"),
+                    vectors_after=result.get("vectors_after"),
+                    local_deleted=result.get("local_deleted"),
+                )
+
+        # partial 鎴?failed锛氫笉纭垹闄わ紝杩斿洖澶辫触璇箟
         if result["status"] == "partial":
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"部分删除失败：{result.get('detail', '')}"
-                    f"（paper_id={paper_id}, vectors_before={result.get('vectors_before')}, "
-                    f"vectors_after={result.get('vectors_after')}, local_deleted={result.get('local_deleted')}）"
-                )
+                    f"Partial delete failed: {result.get('detail', '')}; "
+                    f"paper_id={paper_id}, vectors_before={result.get('vectors_before')}, "
+                    f"vectors_after={result.get('vectors_after')}, local_deleted={result.get('local_deleted')}"
+                ),
             )
 
         # failed
         raise HTTPException(
             status_code=500,
             detail=(
-                f"删除失败：{result.get('detail', '')}"
-                f"（paper_id={paper_id}, error={result.get('error_msg', 'unknown')}）"
-            )
+                f"Delete failed: {result.get('detail', '')}; "
+                f"paper_id={paper_id}, error={result.get('error_msg', 'unknown')}"
+            ),
         )
     except HTTPException:
         raise
     except Exception as e:
-        logger.exception(f"[/api/documents/{paper_id} DELETE] 删除异常: {e}")
-        raise HTTPException(status_code=500, detail=f"删除失败: {str(e)}")
+        logger.exception("[/api/documents/%s DELETE] failed: %s", paper_id, e)
+        raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
 
 
 @app.post("/api/documents/{paper_id}/retry")
 async def retry_document(paper_id: str):
-    """重试失败的文档处理。
-
-    1. 校验状态必须为 failed
-    2. 清理所有中间数据（Qdrant / 派生文件 / md5_records）
-    3. 重置 registry 状态为 processing，绑定新 task_token
-    4. 启动新的异步处理线程（使用持久化的 source.pdf）
-    """
+    """Retry a failed document by cleaning partial data and enqueueing a new job."""
     request_id = _gen_request_id()
     t0 = perf_counter()
     try:
-        _log("1", "/api/documents/retry", request_id, "retry_request_start", "start",
-             elapsed_ms=0, paper_id=paper_id)
-        # ── 状态校验 ─────────────────────────────────────────────────────────
-        registry = load_registry()
-        papers = registry.get("papers", {})
-        if paper_id not in papers:
-            raise HTTPException(status_code=404, detail=f"文档 {paper_id} 不存在")
+        _log(
+            "1",
+            "/api/documents/retry",
+            request_id,
+            "retry_request_start",
+            "start",
+            elapsed_ms=0,
+            paper_id=paper_id,
+        )
 
-        current_status = papers[paper_id].get("status", "")
-        if current_status != "failed":
-            raise HTTPException(
-                status_code=409,
-                detail="只有失败状态的条目可以重试"
-            )
+        with UPLOAD_JOB_MANAGER.lock:
+            registry = load_registry()
+            papers = registry.get("papers", {})
+            if paper_id not in papers:
+                raise HTTPException(status_code=404, detail=f"Document {paper_id} not found")
+            paper = papers[paper_id]
+            if paper.get("status") != "failed":
+                raise HTTPException(status_code=409, detail="Only failed documents can be retried")
+            if not UPLOAD_JOB_MANAGER.has_capacity_locked(registry):
+                raise HTTPException(status_code=429, detail="Upload queue is full. Please retry later.")
+            source_pdf_path = paper.get("pdf_path") or str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
+            original_filename = paper.get("original_filename", paper_id)
 
-        # ── 持久化 PDF 路径校验 ───────────────────────────────────────────────
-        source_pdf_path = str(RUNTIME_PATHS.papers_dir / paper_id / "source.pdf")
         if not os.path.exists(source_pdf_path):
-            raise HTTPException(
-                status_code=400,
-                detail="源文件不存在，请重新上传"
-            )
+            raise HTTPException(status_code=400, detail="Source PDF is missing; please upload again")
 
-        original_filename = papers[paper_id].get("original_filename", paper_id)
-
-        # ── 执行清理 ─────────────────────────────────────────────────────────
         from Paper_RAG.core.retry_utils import cleanup_for_retry
+
         cleanup_result = cleanup_for_retry(paper_id)
         if not cleanup_result.get("success"):
-            logger.error(f"[{paper_id}] 清理失败: {cleanup_result}")
-            _log("1", "/api/documents/retry", request_id, "retry_cleanup_fail", "fail",
-                 elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                 cleanup_result=cleanup_result)
-            raise HTTPException(status_code=500, detail="清理失败，请重试")
-        _log("1", "/api/documents/retry", request_id, "retry_cleanup_done", "done",
-             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-             cleanup_result=cleanup_result)
+            logger.error("[%s] retry cleanup failed: %s", paper_id, cleanup_result)
+            _log(
+                "1",
+                "/api/documents/retry",
+                request_id,
+                "retry_cleanup_fail",
+                "fail",
+                elapsed_ms=(perf_counter() - t0) * 1000,
+                paper_id=paper_id,
+                cleanup_result=cleanup_result,
+            )
+            raise HTTPException(status_code=500, detail="Retry cleanup failed; please try again")
 
-        # ── 绑定新 task_token ────────────────────────────────────────────────
+        _log(
+            "1",
+            "/api/documents/retry",
+            request_id,
+            "retry_cleanup_done",
+            "done",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            paper_id=paper_id,
+            cleanup_result=cleanup_result,
+        )
+
         task_token = str(uuid.uuid4())
-        registry = load_registry()
-        papers = registry.get("papers", {})
-        papers[paper_id]["status"] = "processing"
-        papers[paper_id]["error_msg"] = None
-        papers[paper_id]["task_token"] = task_token
-        save_registry(registry)
+        with UPLOAD_JOB_MANAGER.lock:
+            registry = load_registry()
+            papers = registry.get("papers", {})
+            if paper_id not in papers:
+                raise HTTPException(status_code=404, detail=f"Document {paper_id} not found")
+            paper = papers[paper_id]
+            if paper.get("status") != "failed":
+                raise HTTPException(status_code=409, detail="Document state changed; retry was not queued")
+            if not UPLOAD_JOB_MANAGER.has_capacity_locked(registry):
+                raise HTTPException(status_code=429, detail="Upload queue is full. Please retry later.")
 
-        logger.info(f"[{paper_id}] 重试已启动，task_token={task_token}")
+            paper["status"] = "queued"
+            paper["error_msg"] = None
+            paper["completed_at"] = None
+            paper["task_token"] = task_token
+            paper["queued_at"] = _utc_now_iso()
+            paper["pdf_path"] = source_pdf_path
+            UPLOAD_JOB_MANAGER.submit_locked(
+                UploadJob(
+                    paper_id=paper_id,
+                    source_pdf_path=source_pdf_path,
+                    original_filename=original_filename,
+                    task_token=task_token,
+                    request_id=request_id,
+                    queued_at=perf_counter(),
+                )
+            )
+            save_registry(registry)
 
-        # ── 启动重试线程 ────────────────────────────────────────────────────
-        def run_retry_pipeline():
-            try:
-                from Paper_RAG.core.main import process_pdf_pipeline, PipelineAbortedError
-                import re
-
-                logger.info(f"[{paper_id}] 重试异步处理开始: {original_filename}")
-
-                def should_abort():
-                    try:
-                        reg = load_registry()
-                        p = reg.get("papers", {}).get(paper_id, {})
-                        if p.get("task_token") != task_token:
-                            logger.info(f"[{paper_id}] abort: task_token 不匹配（{task_token} != {p.get('task_token')}）")
-                            return True
-                        if p.get("status") == "deleting":
-                            logger.info(f"[{paper_id}] abort: 状态为 deleting")
-                            return True
-                        return False
-                    except Exception:
-                        return False
-
-                _log("1", "/api/documents/retry", request_id, "retry_pipeline_start", "start",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     filename=original_filename)
-                result = process_pdf_pipeline(source_pdf_path, original_filename, should_abort=should_abort)
-
-                if "检测到删除请求" in result:
-                    logger.info(f"[{paper_id}] 重试处理已中止（并发删除）")
-                    return
-
-                match = re.search(r"生成 (\d+) 个 chunks", result)
-                chunk_count = int(match.group(1)) if match else 0
-
-                try:
-                    reg = load_registry()
-                    p = reg.get("papers", {}).get(paper_id, {})
-                    if paper_id not in reg.get("papers", {}):
-                        logger.info(f"[{paper_id}] completed 回写跳过：记录已不存在")
-                        return
-                    if p.get("task_token") != task_token:
-                        logger.info(f"[{paper_id}] completed 回写跳过：task_token 已变更")
-                        return
-                    if p.get("status") == "deleting":
-                        logger.info(f"[{paper_id}] completed 回写跳过：状态为 deleting")
-                        return
-                except Exception:
-                    return
-
-                update_paper_status(paper_id, "completed", chunk_count=chunk_count)
-                _log("1", "/api/documents/retry", request_id, "retry_pipeline_done", "done",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     chunk_count=chunk_count)
-                logger.info(f"[{paper_id}] 重试处理完成，chunk_count={chunk_count}")
-            except PipelineAbortedError as e:
-                logger.info(f"[{paper_id}] 重试处理中止（PipelineAbortedError）: {e}")
-            except BaseException as e:
-                logger.exception(f"[PIPELINE] retry processing failed {paper_id}: {e}")
-                _log("1", "/api/documents/retry", request_id, "retry_pipeline_fail", "fail",
-                     elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-                     error_type=type(e).__name__, error_msg=str(e))
-                try:
-                    reg = load_registry()
-                    p = reg.get("papers", {}).get(paper_id, {})
-                    if paper_id not in reg.get("papers", {}):
-                        return
-                    if p.get("task_token") != task_token:
-                        return
-                    if p.get("status") == "deleting":
-                        return
-                except Exception:
-                    return
-                update_paper_status(paper_id, "failed", error_msg=str(e))
-
-        threading.Thread(target=run_retry_pipeline, daemon=True).start()
-        return {"paper_id": paper_id, "status": "processing"}
+        _log(
+            "1",
+            "/api/documents/retry",
+            request_id,
+            "retry_queued",
+            "done",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            paper_id=paper_id,
+            queue_status=UPLOAD_JOB_MANAGER.status(),
+        )
+        logger.info("[%s] retry queued task_token=%s", paper_id, task_token)
+        return {"paper_id": paper_id, "status": "queued"}
 
     except HTTPException:
         raise
     except Exception as e:
-        _log("1", "/api/documents/retry", request_id, "retry_request_fail", "fail",
-             elapsed_ms=(perf_counter() - t0) * 1000, paper_id=paper_id,
-             error_type=type(e).__name__, error_msg=str(e))
-        logger.exception(f"[/api/documents/{paper_id}/retry] 重试异常: {e}")
-        raise HTTPException(status_code=500, detail=f"重试失败: {str(e)}")
+        _log(
+            "1",
+            "/api/documents/retry",
+            request_id,
+            "retry_request_fail",
+            "fail",
+            elapsed_ms=(perf_counter() - t0) * 1000,
+            paper_id=paper_id,
+            error_type=type(e).__name__,
+            error_msg=str(e),
+        )
+        logger.exception("[/api/documents/%s/retry] failed: %s", paper_id, e)
+        raise HTTPException(status_code=500, detail=f"Retry failed: {str(e)}")
+
 
 
 def _register_static_frontend() -> None:

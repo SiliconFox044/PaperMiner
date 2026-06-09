@@ -1,7 +1,10 @@
 """Vector Store 模块 - Legal RAG 的 Qdrant 集成。"""
 
+import atexit
 import os
-from typing import List, Optional
+import threading
+import uuid
+from typing import Dict, List, Optional
 
 from langchain_core.documents import Document
 from langchain_qdrant import QdrantVectorStore
@@ -17,31 +20,62 @@ COLLECTION_NAME = "law_papers"
 VECTOR_SIZE = 2048  # 智谱 embedding-3 向量维度
 RUNTIME_PATHS = ensure_runtime_environment()
 
-# ── 单例 client ───────────────────────────────────────────────────────────────
+# ── 共享 client 池（按存储路径复用）───────────────────────────────────────────
 
-_qdrant_client: QdrantClient | None = None
-_qdrant_client_path: str | None = None
+_qdrant_clients: Dict[str, QdrantClient] = {}
+_qdrant_lock = threading.RLock()
+
+
+def _resolve_qdrant_path(path: str | None = None) -> str:
+    """解析并规范化 Qdrant 存储路径。"""
+    if path is None:
+        path = str(RUNTIME_PATHS.qdrant_dir)
+    return os.path.abspath(path)
 
 
 def get_qdrant_client(path: str | None = None) -> QdrantClient:
-    """获取或创建单例 QdrantClient 实例。
+    """获取或创建按路径缓存的 QdrantClient 实例。
 
-    所有调用方在进程生命周期内共享同一个 client 实例。
-    首个调用方决定路径；后续调用方必须使用相同路径，否则会共享该实例。
+    同一路径在进程生命周期内复用同一个 client，不同路径各自持有独立实例。
 
     Args:
         path: Qdrant 存储目录路径
 
     Returns:
-        共享的 QdrantClient 实例
+        与路径绑定的 QdrantClient 实例
     """
-    global _qdrant_client, _qdrant_client_path
-    if path is None:
-        path = str(RUNTIME_PATHS.qdrant_dir)
-    if _qdrant_client is None:
-        _qdrant_client = QdrantClient(path=path)
-        _qdrant_client_path = path
-    return _qdrant_client
+    resolved_path = _resolve_qdrant_path(path)
+    with _qdrant_lock:
+        client = _qdrant_clients.get(resolved_path)
+        if client is None:
+            client = QdrantClient(path=resolved_path)
+            _qdrant_clients[resolved_path] = client
+        return client
+
+
+def close_qdrant_clients(path: str | None = None) -> None:
+    """关闭一个或全部 QdrantClient。
+
+    Args:
+        path: 指定要关闭的 Qdrant 路径；为 None 时关闭全部缓存实例
+    """
+    with _qdrant_lock:
+        if path is None:
+            paths = list(_qdrant_clients.keys())
+        else:
+            paths = [_resolve_qdrant_path(path)]
+
+        for resolved_path in paths:
+            client = _qdrant_clients.pop(resolved_path, None)
+            if client is None:
+                continue
+            try:
+                client.close()
+            except Exception:
+                pass
+
+
+atexit.register(close_qdrant_clients)
 
 
 def collection_exists(client: QdrantClient, collection_name: str) -> bool:
@@ -54,11 +88,24 @@ def collection_exists(client: QdrantClient, collection_name: str) -> bool:
     Returns:
         若 collection 存在则返回 True
     """
-    try:
-        client.get_collection(collection_name)
-        return True
-    except (UnexpectedResponse, Exception):
-        return False
+    with _qdrant_lock:
+        try:
+            client.get_collection(collection_name)
+            return True
+        except UnexpectedResponse as exc:
+            message = str(exc).lower()
+            if (
+                getattr(exc, "status_code", None) == 404
+                or "not found" in message
+                or "does not exist" in message
+            ):
+                return False
+            raise
+        except ValueError as exc:
+            message = str(exc).lower()
+            if "not found" in message or "does not exist" in message:
+                return False
+            raise
 
 
 def create_collection_if_not_exists(client: QdrantClient, collection_name: str = COLLECTION_NAME):
@@ -70,18 +117,19 @@ def create_collection_if_not_exists(client: QdrantClient, collection_name: str =
         client: QdrantClient 实例
         collection_name: 要创建的 collection 名称
     """
-    if not collection_exists(client, collection_name):
-        client.create_collection(
-            collection_name=collection_name,
-            vectors_config=models.VectorParams(
-                size=VECTOR_SIZE,
-                distance=models.Distance.COSINE
+    with _qdrant_lock:
+        if not collection_exists(client, collection_name):
+            client.create_collection(
+                collection_name=collection_name,
+                vectors_config=models.VectorParams(
+                    size=VECTOR_SIZE,
+                    distance=models.Distance.COSINE
+                )
             )
-        )
 
 
 def get_vector_store(
-    embedding_batch_size: int = 50,
+    embedding_batch_size: int = 16,
     collection_name: str = COLLECTION_NAME,
     data_dir: str | None = None
 ) -> QdrantVectorStore:
@@ -116,7 +164,8 @@ def add_chunks_to_vector_store(
     collection_name: str = COLLECTION_NAME,
     data_dir: str | None = None,
     paper_id: str = "",
-    source_filename: str = ""
+    source_filename: str = "",
+    embeddings: Optional[List[List[float]]] = None,
 ) -> int:
     """将文档 chunk 添加到 Qdrant 向量库。
 
@@ -131,7 +180,7 @@ def add_chunks_to_vector_store(
     Returns:
         添加的文档数量
     """
-    if vector_store is None:
+    if embeddings is None and vector_store is None:
         vector_store = get_vector_store(collection_name=collection_name, data_dir=data_dir)
 
     # 存储前为每个文档的 metadata 添加标注
@@ -139,8 +188,33 @@ def add_chunks_to_vector_store(
         doc.metadata["paper_id"] = paper_id
         doc.metadata["source_file"] = source_filename  # 与 server.py 读取字段名保持一致
 
-    # 添加文档（QdrantVectorStore.add_documents 内部处理批处理）
-    vector_store.add_documents(documents)
+    if embeddings is not None:
+        if len(embeddings) != len(documents):
+            raise ValueError("embeddings count must match documents count")
+
+        resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
+        client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
+        create_collection_if_not_exists(client, collection_name)
+
+        points = []
+        for doc, vector in zip(documents, embeddings):
+            points.append(
+                models.PointStruct(
+                    id=str(uuid.uuid4()),
+                    vector=vector,
+                    payload={
+                        **doc.metadata,
+                        "page_content": doc.page_content,
+                    },
+                )
+            )
+
+        with _qdrant_lock:
+            client.upsert(collection_name=collection_name, points=points)
+    else:
+        # 添加文档（QdrantVectorStore.add_documents 内部会再次调用 embedding）
+        with _qdrant_lock:
+            vector_store.add_documents(documents)
 
     return len(documents)
 
@@ -150,7 +224,7 @@ def embed_and_store(
     metadatas: List[dict] = None,
     collection_name: str = COLLECTION_NAME,
     data_dir: str | None = None,
-    batch_size: int = 50,
+    batch_size: int = 16,
     pdf_path: str = None,
     paper_id: str = "",
     source_filename: str = ""
@@ -222,7 +296,8 @@ def embed_and_store(
             )
         )
 
-    client.upsert(collection_name=collection_name, points=points)
+    with _qdrant_lock:
+        client.upsert(collection_name=collection_name, points=points)
     vectors_stored = len(points)
 
     # 步骤 4：读取失败批次数量
@@ -259,24 +334,25 @@ def count_paper_vectors(
     """
     resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
     client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
-    if not collection_exists(client, collection_name):
-        return 0
+    with _qdrant_lock:
+        if not collection_exists(client, collection_name):
+            return 0
 
-    def _count(key: str) -> int:
-        result = client.count(
-            collection_name=collection_name,
-            count_filter=models.Filter(
-                must=[models.FieldCondition(
-                    key=key,
-                    match=models.MatchValue(value=paper_id)
-                )]
-            ),
-            exact=True
-        )
-        return result.count
+        def _count(key: str) -> int:
+            result = client.count(
+                collection_name=collection_name,
+                count_filter=models.Filter(
+                    must=[models.FieldCondition(
+                        key=key,
+                        match=models.MatchValue(value=paper_id)
+                    )]
+                ),
+                exact=True
+            )
+            return result.count
 
-    # 兼容新格式（顶层）和旧格式（metadata 子字段）
-    return _count("paper_id") + _count("metadata.paper_id")
+        # 兼容新格式（顶层）和旧格式（metadata 子字段）
+        return _count("paper_id") + _count("metadata.paper_id")
 
 
 def delete_paper_vectors(
@@ -296,24 +372,25 @@ def delete_paper_vectors(
     """
     resolved_data_dir = data_dir or str(RUNTIME_PATHS.data_dir)
     client = get_qdrant_client(path=os.path.join(resolved_data_dir, "qdrant"))
-    if not collection_exists(client, collection_name):
-        return 0
+    with _qdrant_lock:
+        if not collection_exists(client, collection_name):
+            return 0
 
-    def _delete(key: str):
-        client.delete(
-            collection_name=collection_name,
-            points_selector=models.FilterSelector(
-                filter=models.Filter(
-                    must=[models.FieldCondition(
-                        key=key,
-                        match=models.MatchValue(value=paper_id)
-                    )]
+        def _delete(key: str):
+            client.delete(
+                collection_name=collection_name,
+                points_selector=models.FilterSelector(
+                    filter=models.Filter(
+                        must=[models.FieldCondition(
+                            key=key,
+                            match=models.MatchValue(value=paper_id)
+                        )]
+                    )
                 )
             )
-        )
 
-    # 同时删除新格式和旧格式
-    _delete("paper_id")
-    _delete("metadata.paper_id")
-    # Qdrant filter-based delete 不返回删除数量，返回 -1 表示无法确定
-    return -1
+        # 同时删除新格式和旧格式
+        _delete("paper_id")
+        _delete("metadata.paper_id")
+        # Qdrant filter-based delete 不返回删除数量，返回 -1 表示无法确定
+        return -1

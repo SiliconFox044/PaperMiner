@@ -17,16 +17,22 @@ RUNTIME_PATHS = ensure_runtime_environment()
 from Paper_RAG.pipeline.pdf_parser import parse_pdf
 from Paper_RAG.pipeline.text_cleaner import clean_markdown
 from Paper_RAG.pipeline.chunk_splitter import split_chunks
-from Paper_RAG.pipeline.embedding import embed_documents_batch, compute_md5
+from Paper_RAG.pipeline.embedding import (
+    EmbeddingAbortedError,
+    embed_documents_batch,
+    compute_md5,
+)
 from Paper_RAG.registry.md5_records import load_md5_records, md5_records_upsert
-from Paper_RAG.pipeline.vector_store import get_vector_store, add_chunks_to_vector_store, COLLECTION_NAME
+from Paper_RAG.registry.paper_locks import get_paper_lock
+from Paper_RAG.pipeline.vector_store import add_chunks_to_vector_store, COLLECTION_NAME
 from Paper_RAG.retrieval.retrieval import get_retriever
 from Paper_RAG.generation.generation import create_generation_chain, _extract_json
 from Paper_RAG.registry.paper_registry import load_registry
 from Paper_RAG.utils.inspector import (
-    logger, save_checkpoint, inspect_parsed, inspect_cleaned,
+    logger, inspect_parsed, inspect_cleaned,
     inspect_chunks, inspect_embeddings, inspect_retrieval
 )
+from paperminer_observability import invoke_langchain_runnable, observe, update_current_span
 
 
 # 路径配置
@@ -42,6 +48,7 @@ class PipelineAbortedError(RuntimeError):
     pass
 
 
+@observe(name="process-pdf-pipeline", capture_input=False, capture_output=False)
 def process_pdf_pipeline(pdf_path: str, file_name: str, should_abort: callable = None) -> str:
     """执行完整的 PDF 处理流水线。
 
@@ -62,30 +69,32 @@ def process_pdf_pipeline(pdf_path: str, file_name: str, should_abort: callable =
     # 检查 MD5 去重
     md5_hash = compute_md5(pdf_path)
     records = load_md5_records()
+    update_current_span(
+        metadata={
+            "file_name": file_name,
+            "pdf_path": pdf_path,
+            "md5_prefix": md5_hash[:8],
+        }
+    )
 
     if md5_hash in records:
-        return f"文档已存在（MD5: {md5_hash[:8]}...），已跳过处理。"
+        duplicate_message = f"文档已存在（MD5: {md5_hash[:8]}...），已跳过处理。"
+        update_current_span(output={"status": "duplicate", "message": duplicate_message})
+        return duplicate_message
 
     try:
         # 步骤 1：使用 MinerU 解析 PDF
         markdown_text = parse_pdf(pdf_path)
         inspect_parsed(markdown_text, source_file=file_name)
-        save_checkpoint("parsed", {"markdown": markdown_text, "source_file": file_name})
 
         # 步骤 2：清洗 Markdown
         cleaned_text = clean_markdown(markdown_text)
         inspect_cleaned(markdown_text, cleaned_text)
-        save_checkpoint("cleaned", {"raw_chars": len(markdown_text), "cleaned_chars": len(cleaned_text), "cleaned_preview": cleaned_text[:1000]})
 
         # 步骤 3：切分为 chunks
         chunks = split_chunks(cleaned_text)
         inspect_chunks(chunks, source_file=file_name)
         # 保存可序列化的 chunk 检查点数据
-        chunk_data = [
-            {"page_content": c.page_content, "metadata": c.metadata}
-            for c in chunks
-        ]
-        save_checkpoint("chunks", {"chunks": chunk_data, "total": len(chunks)})
 
         # Step 4: Add metadata to chunks
         paper_id = md5_hash[:8]  # 从已计算的 md5_hash 截取前8位
@@ -93,57 +102,87 @@ def process_pdf_pipeline(pdf_path: str, file_name: str, should_abort: callable =
             chunk.metadata["paper_id"] = paper_id    # ← 写入 paper_id
             chunk.metadata["source_file"] = file_name
             chunk.metadata["chunk_index"] = i
+        update_current_span(
+            metadata={
+                "paper_id": paper_id,
+                "chunks_count": len(chunks),
+            }
+        )
+
+        def assert_not_aborted(stage: str) -> None:
+            if should_abort and should_abort():
+                raise PipelineAbortedError(f"[{paper_id}] {stage}检测到删除请求，已停止")
 
         # Step 4.5: Save chunks to local file
-        if should_abort and should_abort():
-            raise PipelineAbortedError(f"[{paper_id}] chunks 写入前检测到删除请求，已停止")
-        local_dir = os.path.join(DATA_DIR, "papers", paper_id)
-        os.makedirs(local_dir, exist_ok=True)
-        chunks_json_path = os.path.join(local_dir, "chunks.json")
-        chunk_data = [
-            {"page_content": c.page_content, "metadata": dict(c.metadata)}
-            for c in chunks
-        ]
-        with open(chunks_json_path, "w", encoding="utf-8") as f:
-            json.dump(chunk_data, f, ensure_ascii=False, indent=2)
+        with get_paper_lock(paper_id):
+            assert_not_aborted("chunks 写入前")
+            local_dir = os.path.join(DATA_DIR, "papers", paper_id)
+            os.makedirs(local_dir, exist_ok=True)
+            chunks_json_path = os.path.join(local_dir, "chunks.json")
+            chunk_data = [
+                {"page_content": c.page_content, "metadata": dict(c.metadata)}
+                for c in chunks
+            ]
+            with open(chunks_json_path, "w", encoding="utf-8") as f:
+                json.dump(chunk_data, f, ensure_ascii=False, indent=2)
 
         # 步骤 5：批量 embed chunks
-        if should_abort and should_abort():
-            raise PipelineAbortedError(f"[{paper_id}] 向量写入前检测到删除请求，已停止")
+        assert_not_aborted("embedding 开始前")
         texts = [chunk.page_content for chunk in chunks]
-        embeddings = embed_documents_batch(
-            documents=texts,
-            batch_size=50,
-            pdf_path=pdf_path,
-            data_dir=DATA_DIR
-        )
+        try:
+            embeddings = embed_documents_batch(
+                documents=texts,
+                batch_size=16,
+                pdf_path=pdf_path,
+                data_dir=DATA_DIR,
+                should_abort=should_abort,
+            )
+        except EmbeddingAbortedError as exc:
+            raise PipelineAbortedError(str(exc)) from exc
         inspect_embeddings(embeddings, texts)
-        # 保存检查点（embeddings 转为列表以便 JSON 序列化）
-        save_checkpoint("embeddings", {
-            "count": len(embeddings),
-            "dimension": len(embeddings[0]) if embeddings else 0,
-            "sample": embeddings[0][:5] if embeddings else []
-        })
+        with get_paper_lock(paper_id):
+            # 步骤 6：写入 Qdrant
+            assert_not_aborted("向量写入前")
+            add_chunks_to_vector_store(
+                chunks,
+                collection_name=COLLECTION_NAME,
+                data_dir=DATA_DIR,
+                paper_id=paper_id,
+                source_filename=file_name,
+                embeddings=embeddings,
+            )
 
-        # 步骤 6：写入 Qdrant
-        vector_store = get_vector_store(collection_name=COLLECTION_NAME, data_dir=DATA_DIR)
-        add_chunks_to_vector_store(chunks, vector_store, paper_id=paper_id, source_filename=file_name)
+            # 步骤 7：Qdrant 写入成功后立即记录 MD5
+            # 必须在 Qdrant 写入成功后立即记录，防止崩溃重跑时重复 upsert
+            assert_not_aborted("md5_records 写入前")
+            md5_records_upsert(md5_hash, file_name, len(chunks))
 
-        # 步骤 7：Qdrant 写入成功后立即记录 MD5
-        # 必须在 Qdrant 写入成功后立即记录，防止崩溃重跑时重复 upsert
-        if should_abort and should_abort():
-            raise PipelineAbortedError(f"[{paper_id}] md5_records 写入前检测到删除请求，已停止")
-        md5_records_upsert(md5_hash, file_name, len(chunks))
-
-        return f"成功处理：{file_name}，生成 {len(chunks)} 个 chunks"
+        success_message = f"成功处理：{file_name}，生成 {len(chunks)} 个 chunks"
+        update_current_span(
+            output={
+                "status": "completed",
+                "paper_id": paper_id,
+                "chunks_count": len(chunks),
+            }
+        )
+        return success_message
 
     except PipelineAbortedError:
+        update_current_span(output={"status": "aborted"})
         raise
     except Exception as e:
         logger.error(f"[PIPELINE] 处理失败: {e}")
+        update_current_span(
+            output={
+                "status": "failed",
+                "error_type": type(e).__name__,
+                "error_message": str(e),
+            }
+        )
         raise RuntimeError(f"处理 PDF 时出错: {str(e)}")
 
 
+@observe(name="answer-question", capture_input=False, capture_output=False)
 def answer_question(
     question: str,
     pre_retrieved_docs: list = None
@@ -160,6 +199,12 @@ def answer_question(
     """
     global _searcher, _generation_chain
     try:
+        update_current_span(
+            metadata={
+                "question_length": len(question),
+                "pre_retrieved_docs_count": len(pre_retrieved_docs or []),
+            }
+        )
         # [server.py 对接] 支持外部传入预检索文档，用于 paper_ids 范围过滤
         if pre_retrieved_docs is not None:
             docs = pre_retrieved_docs
@@ -184,16 +229,33 @@ def answer_question(
         # [/server.py 对接]
 
         if not docs:
+            update_current_span(output={"status": "empty", "docs_count": 0})
             return "未找到相关文档，请尝试其他问题或上传相关法律文档。"
 
         # 懒加载 generation chain
         if _generation_chain is None:
             _generation_chain = create_generation_chain()
-        answer = _generation_chain.invoke({"documents": docs, "question": question})
+        answer = invoke_langchain_runnable(
+            _generation_chain,
+            {"documents": docs, "question": question},
+            run_name="legal-rag-answer-generation",
+            tags=["rag", "generation", "answer"],
+            metadata={
+                "documents_count": len(docs),
+            },
+        )
+        update_current_span(output={"status": "completed", "docs_count": len(docs)})
 
         return _extract_json(answer)
 
     except Exception as e:
+        update_current_span(
+            output={
+                "status": "failed",
+                "error_type": type(e).__name__,
+                "error_message": str(e),
+            }
+        )
         return f"回答问题时出错: {str(e)}"
 
 
