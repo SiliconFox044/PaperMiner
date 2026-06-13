@@ -85,11 +85,11 @@ export function SetupWizard({ bootstrap, onConfigured }: SetupWizardProps) {
         <section className="max-w-xl flex-1 space-y-6">
           <div className="space-y-4">
             <span className="inline-flex rounded-full bg-amber-100 px-3 py-1 text-xs font-medium tracking-[0.2em] text-amber-800">
-              PAPERMINER DESKTOP BETA
+              PAPERMINER
             </span>
             <h1 className="text-4xl font-semibold tracking-tight">首次启动配置</h1>
             <p className="text-base leading-7 text-slate-600">
-              首版桌面版仍然依赖 DeepSeek、智谱、SiliconFlow 与 MinerU 在线服务。
+              本程序运行依赖 DeepSeek、智谱、SiliconFlow 与 MinerU 在线服务。
               请先填入你的 API Key，保存后即可进入文献库、观点搜索和知识问答。
             </p>
           </div>
@@ -102,8 +102,6 @@ export function SetupWizard({ bootstrap, onConfigured }: SetupWizardProps) {
             <div className="mt-4 grid gap-3 text-sm text-slate-600">
               <div>当前模式：{bootstrap.mode}</div>
               <div>已配置服务：{configuredCount} / 4</div>
-              <div>配置目录：{bootstrap.directories.config}</div>
-              <div>数据目录：{bootstrap.directories.data}</div>
             </div>
 
             {bootstrap.migration.available && (
@@ -166,8 +164,7 @@ export function SetupWizard({ bootstrap, onConfigured }: SetupWizardProps) {
 
           <div className="mt-6 flex flex-wrap items-center justify-between gap-3">
             <p className="max-w-xl text-sm leading-6 text-slate-500">
-              保存后会写入本地 `config/.env`。首版桌面版仍需联网调用上述服务，Windows 可能在首次安装时提示
-              SmartScreen 风险，这属于未签名公测版的正常表现。
+              保存后会写入本地 `config/.env`。
             </p>
             <button
               onClick={handleSaveAndValidate}
