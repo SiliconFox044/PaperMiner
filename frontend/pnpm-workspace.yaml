@@ -1,2 +1,13 @@
 packages:
   - '.'
+
+overrides:
+  vite: 6.3.5
+
+onlyBuiltDependencies:
+  - '@tailwindcss/oxide'
+  - esbuild
+
+allowBuilds:
+  '@tailwindcss/oxide': false
+  esbuild: false

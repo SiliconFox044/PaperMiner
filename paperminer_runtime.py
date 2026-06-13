@@ -36,10 +36,21 @@ class RuntimePaths:
 
 
 def _default_desktop_root() -> Path:
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
+
     local_appdata = os.getenv("LOCALAPPDATA")
     if local_appdata:
         return Path(local_appdata) / APP_NAME
-    return Path.home() / "AppData" / "Local" / APP_NAME
+
+    if sys.platform.startswith("win"):
+        return Path.home() / "AppData" / "Local" / APP_NAME
+
+    xdg_data_home = os.getenv("XDG_DATA_HOME")
+    if xdg_data_home:
+        return Path(xdg_data_home) / APP_NAME
+
+    return Path.home() / ".local" / "share" / APP_NAME
 
 
 def _resolve_mode() -> str:

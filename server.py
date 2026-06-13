@@ -1,9 +1,8 @@
-﻿"""LegalRAG HTTP API Server.
+﻿"""PaperMiner HTTP API Server.
 
-鐙珛 Web 鏈嶅姟鍏ュ彛锛屼笉淇敼 Paper_RAG/ 鍐呴儴浠讳綍鐜版湁鏂囦欢锛?
-鍙粠澶栭儴瀵煎叆骞惰皟鐢ㄥ叾涓殑妯″潡銆?
+独立 Web 服务入口，不修改 Paper_RAG/ 内部模块。
 
-鍚姩鍛戒护锛歱ython server.py 鎴?uvicorn server:app --reload --port 8000
+开发时可通过 python server.py 或 uvicorn server:app --reload --port 8000 启动。
 """
 
 import asyncio
@@ -22,7 +21,7 @@ from datetime import datetime
 from hashlib import md5
 from pathlib import Path
 from time import perf_counter
-from typing import Optional
+from typing import Any, Literal, Optional
 
 os.environ['NO_PROXY'] = '*' 
 
@@ -37,14 +36,14 @@ from paperminer_runtime import (
     import_legacy_state,
     is_configuration_complete,
 )
-from paperminer_observability import invoke_langchain_runnable, shutdown_langfuse, start_observation
+from paperminer_observability import invoke_langchain_runnable, shutdown_observability, start_observation
 
 RUNTIME_PATHS = ensure_runtime_environment()
 
 # 鈹€鈹€ FastAPI 妗嗘灦鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 from fastapi import FastAPI, HTTPException, Query, UploadFile, File, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import requests
@@ -490,7 +489,7 @@ async def _boot_log():
 
 @app.on_event("shutdown")
 async def _shutdown_observability():
-    shutdown_langfuse()
+    shutdown_observability()
 
 
 # 鈹€鈹€ 妫€绱㈠巻鍙叉寔涔呭寲 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -546,6 +545,8 @@ def save_qa_current(body: dict = Body(...)):
 # 鈹€鈹€ 鍏ㄥ眬鍗曚緥鍒濆鍖栤攢鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 _searcher = None
 _qa_chain = None
+_qa_stream_chain = None
+_opinion_stream_chain = None
 
 
 def get_searcher():
@@ -569,12 +570,30 @@ def get_qa_chain():
     return _qa_chain
 
 
+def get_qa_stream_chain():
+    """Return the shared streaming QA chain instance."""
+    global _qa_stream_chain
+    if _qa_stream_chain is None:
+        from Paper_RAG.generation.generation import create_qa_stream_chain
+        _qa_stream_chain = create_qa_stream_chain()
+    return _qa_stream_chain
+
+
+def get_opinion_stream_chain():
+    """Return the shared streaming opinion-analysis chain instance."""
+    global _opinion_stream_chain
+    if _opinion_stream_chain is None:
+        from Paper_RAG.generation.generation import create_generation_stream_chain
+        _opinion_stream_chain = create_generation_stream_chain()
+    return _opinion_stream_chain
+
+
 # 鈹€鈹€ Pydantic 璇锋眰/鍝嶅簲妯″瀷鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
 class RetrieveRequest(BaseModel):
-    query: str = Field(..., min_length=1, description="鎼滅储鏂囨湰")
-    top_k: int = Field(default=5, ge=3, le=20, description="杩斿洖缁撴灉鏁伴噺")
-    paper_ids: list[str] = Field(default_factory=list, description="鎸囧畾妫€绱㈣寖鍥寸殑鏂囨。 ID 鍒楄〃")
+    query: str = Field(..., min_length=1, description="检索文本")
+    top_k: int = Field(default=5, ge=3, le=20, description="返回结果数量")
+    paper_ids: list[str] = Field(default_factory=list, description="限定检索范围的文档 ID 列表")
 
 
 class RetrieveResultItem(BaseModel):
@@ -591,10 +610,16 @@ class RetrieveResponse(BaseModel):
     analysis_sources: Optional[list[dict]] = None
 
 
+class HistoryMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1, description="历史消息内容")
+
+
 class AnswerRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="闂鏂囨湰")
-    paper_ids: list[str] = Field(default_factory=list, description="鎸囧畾妫€绱㈣寖鍥寸殑 paper_id 鍒楄〃锛圡D5鍓?浣嶏級")
-    mode: str = Field(default="qa", description="鐢熸垚妯″紡锛歲a=鐭ヨ瘑闂瓟锛宱pinion=瑙傜偣鎼滅储寮曠敤")
+    question: str = Field(..., min_length=1, description="问题文本")
+    paper_ids: list[str] = Field(default_factory=list, description="限定检索范围的 paper_id 列表（MD5 前 8 位）")
+    mode: str = Field(default="qa", description="生成模式：qa=知识问答，opinion=观点搜索引用")
+    history: list[HistoryMessage] = Field(default_factory=list, description="最近会话历史，仅供模块三 QA 使用")
 
 
 class SourceItem(BaseModel):
@@ -721,22 +746,280 @@ class MigrateLegacyRequest(BaseModel):
 
 # 鈹€鈹€ 杈呭姪鍑芥暟鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
 
+def _doc_metadata_value(doc, key: str, default=None):
+    value = doc.metadata.get(key)
+    if value is not None:
+        return value
+    nested = doc.metadata.get("metadata")
+    if isinstance(nested, dict):
+        return nested.get(key, default)
+    return default
+
+
+def _source_from_registry(paper_id: str | None) -> str | None:
+    if not paper_id:
+        return None
+    try:
+        paper = load_registry().get("papers", {}).get(paper_id)
+    except Exception:
+        return None
+    if not paper:
+        return None
+    return paper.get("original_filename")
+
+
 def _doc_to_result_item(doc) -> RetrieveResultItem:
-    """Endpoint handler."""
-    headings = doc.metadata.get("headings", [])
+    """Convert a retrieved Document into the frontend response shape."""
+    headings = _doc_metadata_value(doc, "headings", [])
     if isinstance(headings, list):
         path_str = " > ".join(headings)
     else:
         path_str = str(headings)
     doc_id = md5(doc.page_content[:100].encode()).hexdigest()[:16]
-    similarity = float(doc.metadata.get("relevance_score", 0.0))
+    similarity = float(_doc_metadata_value(doc, "relevance_score", 0.0))
+    paper_id = _doc_metadata_value(doc, "paper_id")
+    source = (
+        _doc_metadata_value(doc, "source_file")
+        or _source_from_registry(paper_id)
+        or "未知来源"
+    )
     return RetrieveResultItem(
         id=doc_id,
-        source=doc.metadata.get("source_file", "鏈煡鏉ユ簮"),
+        source=source,
         similarity=round(similarity, 4),
         text=doc.page_content,
         path=path_str,
     )
+
+
+def _doc_to_source_item(doc) -> SourceItem:
+    """Convert a retrieved Document into the frontend source panel shape."""
+    headings = _doc_metadata_value(doc, "headings", [])
+    if isinstance(headings, list):
+        path_str = " > ".join(headings)
+    else:
+        path_str = str(headings)
+    paper_id = _doc_metadata_value(doc, "paper_id")
+    source = (
+        _doc_metadata_value(doc, "source_file")
+        or _source_from_registry(paper_id)
+        or "未知来源"
+    )
+    excerpt = " ".join(doc.page_content.strip().split())
+    if len(excerpt) > 180:
+        excerpt = f"{excerpt[:177].rstrip()}..."
+    return SourceItem(file=source, path=path_str, excerpt=excerpt)
+
+
+def _build_sources_from_docs(docs: list, limit: int = 6) -> list[SourceItem]:
+    """Build a stable list of source items directly from retrieved documents."""
+    items: list[SourceItem] = []
+    seen: set[tuple[str, str, str]] = set()
+    for doc in docs:
+        source_item = _doc_to_source_item(doc)
+        key = (source_item.file, source_item.path, source_item.excerpt)
+        if key in seen:
+            continue
+        seen.add(key)
+        items.append(source_item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _select_retrieve_docs_for_llm(docs: list, *, used_fallback: bool) -> list:
+    """Select the subset of retrieval docs that should be sent to the module-2 LLM."""
+    if used_fallback:
+        return docs[:5]
+
+    similarity_threshold = 0.7
+    high_quality_docs = [
+        doc for doc in docs
+        if float(_doc_metadata_value(doc, "relevance_score", 0.0) or 0.0) > similarity_threshold
+    ]
+    return high_quality_docs[:5]
+
+
+def _stream_event(payload: dict[str, Any]) -> bytes:
+    """Encode one NDJSON event for the frontend stream reader."""
+    return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _stream_accepts_ndjson(http_request: Request) -> bool:
+    accept = http_request.headers.get("accept", "")
+    response_mode = http_request.headers.get("x-response-mode", "")
+    return (
+        "application/x-ndjson" in accept
+        or response_mode.lower() == "stream"
+    )
+
+
+MAX_HISTORY_TURNS = 5
+MAX_HISTORY_MESSAGES = MAX_HISTORY_TURNS * 2
+MAX_HISTORY_MESSAGE_CHARS = 1200
+MAX_HISTORY_TOTAL_CHARS = 8000
+
+
+def _trim_history_content(content: str, limit: int = MAX_HISTORY_MESSAGE_CHARS) -> str:
+    trimmed = content.strip()
+    if len(trimmed) <= limit:
+        return trimmed
+    return f"{trimmed[:limit - 3].rstrip()}..."
+
+
+def _sanitize_history_messages(history: list[HistoryMessage]) -> list[HistoryMessage]:
+    if not history:
+        return []
+
+    turns: list[tuple[HistoryMessage, HistoryMessage]] = []
+    pending_user: HistoryMessage | None = None
+
+    for message in history:
+        content = _trim_history_content(message.content)
+        if not content:
+            continue
+
+        cleaned = HistoryMessage(role=message.role, content=content)
+        if cleaned.role == "user":
+            pending_user = cleaned
+            continue
+        if pending_user is None:
+            continue
+        turns.append((pending_user, cleaned))
+        pending_user = None
+
+    selected_turns: list[tuple[HistoryMessage, HistoryMessage]] = []
+    total_chars = 0
+
+    for turn in reversed(turns):
+        turn_chars = len(turn[0].content) + len(turn[1].content)
+        if selected_turns and (
+            len(selected_turns) >= MAX_HISTORY_TURNS
+            or total_chars + turn_chars > MAX_HISTORY_TOTAL_CHARS
+        ):
+            break
+        selected_turns.append(turn)
+        total_chars += turn_chars
+
+    selected_turns.reverse()
+    flattened = [message for turn in selected_turns for message in turn]
+    return flattened[:MAX_HISTORY_MESSAGES]
+
+
+def _sync_answer_search(
+    request: AnswerRequest,
+    *,
+    request_id: str,
+    session_id: str | None,
+    user_id: str | None,
+    trace_metadata: dict[str, Any],
+    paper_ids_count: int,
+) -> dict[str, Any]:
+    """Run retrieval and rerank synchronously for /api/answer callers."""
+    with start_observation(
+        "api.answer.worker",
+        metadata=trace_metadata,
+        trace_id_seed=request_id,
+        session_id=session_id,
+        user_id=user_id,
+        tags=["api", "answer", "worker"],
+    ):
+        searcher = get_searcher()
+        used_fallback = False
+        fallback_reason = None
+
+        if not request.paper_ids:
+            try:
+                docs = searcher.retrieve_and_rerank(request.question)
+            except Exception as rerank_err:
+                used_fallback = True
+                fallback_reason = _exc_summary(rerank_err)
+                logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
+                with start_observation(
+                    "api.answer.vector-fallback",
+                    metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+                ):
+                    docs = searcher.get_retriever().invoke(request.question)
+                docs = searcher.hydrate_documents(docs)
+        else:
+            try:
+                docs = searcher.retrieve_and_rerank(request.question, request.paper_ids)
+            except Exception as rerank_err:
+                used_fallback = True
+                fallback_reason = _exc_summary(rerank_err)
+                logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
+                with start_observation(
+                    "api.answer.vector-fallback",
+                    metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+                ):
+                    all_docs = searcher.get_retriever().invoke(request.question)
+                all_docs = searcher.hydrate_documents(all_docs)
+                docs = [
+                    doc for doc in all_docs
+                    if doc.metadata.get("paper_id") in request.paper_ids
+                    or doc.metadata.get("metadata.paper_id") in request.paper_ids
+                ]
+
+        return {
+            "docs": docs,
+            "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason,
+        }
+
+
+def _sync_retrieve_search(
+    request: RetrieveRequest,
+    *,
+    request_id: str,
+    session_id: str | None,
+    user_id: str | None,
+    trace_metadata: dict[str, Any],
+    paper_ids_count: int,
+) -> dict[str, Any]:
+    """Run retrieval and ranking synchronously for /api/retrieve callers."""
+    with start_observation(
+        "api.retrieve.worker",
+        metadata=trace_metadata,
+        trace_id_seed=request_id,
+        session_id=session_id,
+        user_id=user_id,
+        tags=["api", "retrieve", "worker"],
+    ):
+        searcher = get_searcher()
+        used_fallback = False
+        fallback_reason = None
+
+        try:
+            docs = searcher.retrieve_and_rerank(
+                request.query,
+                request.paper_ids if request.paper_ids else None,
+                rerank_top_n=request.top_k
+            )
+        except Exception as rerank_err:
+            used_fallback = True
+            fallback_reason = _exc_summary(rerank_err)
+            logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
+            with start_observation(
+                "api.retrieve.vector-fallback",
+                metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
+            ):
+                docs = searcher.get_retriever().invoke(request.query)
+            docs = searcher.hydrate_documents(docs)
+            if request.paper_ids:
+                docs = [
+                    doc for doc in docs
+                    if doc.metadata.get("paper_id") in request.paper_ids
+                    or doc.metadata.get("metadata.paper_id") in request.paper_ids
+                ]
+            docs = docs[:request.top_k]
+
+        docs_for_llm = _select_retrieve_docs_for_llm(docs, used_fallback=used_fallback)
+        return {
+            "docs": docs,
+            "docs_for_llm": docs_for_llm,
+            "used_fallback": used_fallback,
+            "fallback_reason": fallback_reason,
+        }
 
 
 def _frontend_ready() -> bool:
@@ -774,15 +1057,9 @@ def _ensure_runtime_ready(require_api_keys: bool = False) -> None:
         )
 
 
-def _langfuse_request_identity(http_request: Request) -> tuple[str | None, str | None]:
-    session_id = (
-        http_request.headers.get("X-Langfuse-Session-Id")
-        or http_request.headers.get("X-Session-Id")
-    )
-    user_id = (
-        http_request.headers.get("X-Langfuse-User-Id")
-        or http_request.headers.get("X-User-Id")
-    )
+def _request_identity(http_request: Request) -> tuple[str | None, str | None]:
+    session_id = http_request.headers.get("X-Session-Id")
+    user_id = http_request.headers.get("X-User-Id")
     return session_id, user_id
 
 
@@ -974,7 +1251,7 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
     """Endpoint handler."""
     _ensure_runtime_ready(require_api_keys=True)
     if not request.query.strip():
-        raise HTTPException(status_code=422, detail="query 涓嶈兘涓虹┖")
+        raise HTTPException(status_code=422, detail="query 不能为空")
 
     request_id = _gen_request_id()
     t0 = perf_counter()
@@ -983,13 +1260,186 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
     _log("2", "/api/retrieve", request_id, S_REQUEST_START, "start",
          elapsed_ms=0, query_len=query_len, top_k=request.top_k, paper_ids_count=paper_ids_count)
 
-    session_id, user_id = _langfuse_request_identity(http_request)
+    session_id, user_id = _request_identity(http_request)
     trace_metadata = {
         "request_id": request_id,
         "route": "/api/retrieve",
         "top_k": request.top_k,
         "paper_ids_count": paper_ids_count,
     }
+
+    if _stream_accepts_ndjson(http_request):
+        async def stream_retrieve_events():
+            analysis_text = ""
+            analysis_sources: list[SourceItem] = []
+            docs: list = []
+            docs_for_llm: list = []
+
+            with start_observation(
+                "api.retrieve",
+                input_payload={
+                    "query": request.query,
+                    "top_k": request.top_k,
+                    "paper_ids": request.paper_ids,
+                },
+                metadata=trace_metadata,
+                trace_id_seed=request_id,
+                session_id=session_id,
+                user_id=user_id,
+                tags=["api", "retrieve", "rag", "stream"],
+            ) as trace_span:
+                try:
+                    yield _stream_event({
+                        "type": "start",
+                        "request_id": request_id,
+                    })
+
+                    _log("2", "/api/retrieve", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
+                    t_retrieve = perf_counter()
+                    loop = asyncio.get_running_loop()
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: _sync_retrieve_search(
+                            request,
+                            request_id=request_id,
+                            session_id=session_id,
+                            user_id=user_id,
+                            trace_metadata=trace_metadata,
+                            paper_ids_count=paper_ids_count,
+                        ),
+                    )
+
+                    docs = result["docs"]
+                    docs_for_llm = result["docs_for_llm"]
+                    used_fallback = result["used_fallback"]
+                    fallback_reason = result["fallback_reason"]
+
+                    retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
+                    _log("2", "/api/retrieve", request_id, S_RETRIEVE_DONE, "done",
+                         elapsed_ms=retrieve_elapsed, docs_count=len(docs),
+                         used_fallback=used_fallback,
+                         fallback_reason=fallback_reason if used_fallback else None)
+
+                    results = [_doc_to_result_item(doc) for doc in docs[: request.top_k]]
+                    yield _stream_event({
+                        "type": "retrieval",
+                        "results": [item.model_dump() for item in results],
+                        "used_fallback": used_fallback,
+                    })
+
+                    if used_fallback and fallback_reason:
+                        yield _stream_event({
+                            "type": "warning",
+                            "message": f"重排序失败，已自动降级为纯向量检索：{fallback_reason}",
+                        })
+
+                    _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_START, "start", elapsed_ms=0)
+
+                    if not docs_for_llm:
+                        analysis_text = (
+                            "### 1. 判定结论\n"
+                            "- ⚪ 缺乏支撑\n\n"
+                            "### 2. 逻辑比对分析\n"
+                            "目前文献库中缺乏与该论点相似的高质量文献片段。"
+                            "接下来展示的文献片段与原论点相似系数 < 0.7，仅供参考。\n\n"
+                            "### 3. 核心证据提取\n"
+                            "- 无"
+                        )
+                        analysis_sources = _build_sources_from_docs(docs[: min(len(docs), max(request.top_k, 1))])
+                        _log("2", "/api/retrieve", request_id, S_NO_QUALITY_DOCS, "done",
+                             elapsed_ms=0, analysis_len=len(analysis_text))
+                        yield _stream_event({
+                            "type": "warning",
+                            "message": "当前没有达到阈值的高质量文献片段，以下分析仅作参考。",
+                        })
+                        yield _stream_event({"type": "content_delta", "delta": analysis_text})
+                        yield _stream_event({
+                            "type": "sources",
+                            "sources": [item.model_dump() for item in analysis_sources],
+                        })
+                    else:
+                        chain = get_opinion_stream_chain()
+                        t_generate = perf_counter()
+
+                        if hasattr(chain, "astream"):
+                            async for chunk in chain.astream({"documents": docs_for_llm, "question": request.query}):
+                                chunk_text = str(chunk)
+                                if not chunk_text:
+                                    continue
+                                analysis_text += chunk_text
+                                yield _stream_event({"type": "content_delta", "delta": chunk_text})
+                        else:
+                            raw_analysis = await loop.run_in_executor(
+                                None,
+                                lambda: invoke_langchain_runnable(
+                                    chain,
+                                    {"documents": docs_for_llm, "question": request.query},
+                                    run_name="legal-rag-opinion-generation",
+                                    session_id=session_id,
+                                    user_id=user_id,
+                                    tags=["rag", "generation", "opinion"],
+                                    metadata={
+                                        "request_id": request_id,
+                                        "documents_count": len(docs_for_llm),
+                                        "top_k": request.top_k,
+                                    },
+                                ),
+                            )
+                            analysis_text = raw_analysis or ""
+                            if analysis_text:
+                                yield _stream_event({"type": "content_delta", "delta": analysis_text})
+
+                        llm_elapsed_ms = (perf_counter() - t_generate) * 1000
+                        _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "done",
+                             elapsed_ms=llm_elapsed_ms, analysis_len=len(analysis_text))
+
+                        analysis_sources = _build_sources_from_docs(docs_for_llm)
+                        yield _stream_event({
+                            "type": "sources",
+                            "sources": [item.model_dump() for item in analysis_sources],
+                        })
+
+                    total_elapsed = (perf_counter() - t0) * 1000
+                    _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "done",
+                         elapsed_ms=total_elapsed,
+                         results_count=len(results),
+                         has_analysis=bool(analysis_text),
+                         analysis_sources_count=len(analysis_sources))
+                    if trace_span is not None:
+                        trace_span.update(
+                            output={
+                                "results_count": len(results),
+                                "docs_for_llm_count": len(docs_for_llm),
+                                "has_analysis": bool(analysis_text),
+                                "analysis_sources_count": len(analysis_sources),
+                            }
+                        )
+                    yield _stream_event({"type": "done"})
+                except Exception as e:
+                    total_elapsed = (perf_counter() - t0) * 1000
+                    logger.exception(f"[/api/retrieve] 流式检索异常: {e}")
+                    _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "fail",
+                         elapsed_ms=total_elapsed, error_type=type(e).__name__,
+                         error_msg=_exc_summary(e))
+                    if trace_span is not None:
+                        trace_span.update(
+                            output={"status": "failed", "error_type": type(e).__name__},
+                            metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
+                        )
+                    yield _stream_event({
+                        "type": "error",
+                        "message": f"检索分析中断：{_exc_summary(e, max_len=200)}",
+                    })
+                    yield _stream_event({"type": "done"})
+
+        return StreamingResponse(
+            stream_retrieve_events(),
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     with start_observation(
         "api.retrieve",
@@ -1010,81 +1460,48 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
             t_retrieve = perf_counter()
 
             def _sync_retrieve_and_analyze():
-                with start_observation(
-                    "api.retrieve.worker",
-                    metadata=trace_metadata,
-                    trace_id_seed=request_id,
+                result = _sync_retrieve_search(
+                    request,
+                    request_id=request_id,
                     session_id=session_id,
                     user_id=user_id,
-                    tags=["api", "retrieve", "worker"],
-                ):
-                    searcher = get_searcher()
-                    used_fallback = False
-                    fallback_reason = None
+                    trace_metadata=trace_metadata,
+                    paper_ids_count=paper_ids_count,
+                )
 
+                docs = result["docs"]
+                used_fallback = result["used_fallback"]
+                fallback_reason = result["fallback_reason"]
+                docs_for_llm = result["docs_for_llm"]
+
+                t_llm = perf_counter()
+                if not docs_for_llm:
+                    raw_analysis = None
+                    llm_status = "no_quality_docs"
+                else:
                     try:
-                        docs = searcher.retrieve_and_rerank(
-                            request.query,
-                            request.paper_ids if request.paper_ids else None,
-                            rerank_top_n=request.top_k
+                        raw_analysis = answer_question(
+                            question=request.query,
+                            pre_retrieved_docs=docs_for_llm
                         )
-                    except Exception as rerank_err:
-                        used_fallback = True
-                        fallback_reason = _exc_summary(rerank_err)
-                        logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
-                        with start_observation(
-                            "api.retrieve.vector-fallback",
-                            metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
-                        ):
-                            docs = searcher.get_retriever().invoke(request.query)
-                        if request.paper_ids:
-                            docs = [
-                                doc for doc in docs
-                                if doc.metadata.get("paper_id") in request.paper_ids
-                                or doc.metadata.get("metadata.paper_id") in request.paper_ids
-                            ]
-                        docs = docs[:request.top_k]
-
-                    # 鈹€鈹€ 鐩镐技搴﹁繃婊わ細鍙彇 similarity > 0.7 鐨勭墖娈靛彂缁?LLM 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-                    if used_fallback:
-                        docs_for_llm = docs[:5]
-                    else:
-                        SIMILARITY_THRESHOLD = 0.7
-                        high_quality_docs = [
-                            doc for doc in docs
-                            if doc.metadata.get("relevance_score", 0.0) > SIMILARITY_THRESHOLD
-                        ]
-                        docs_for_llm = high_quality_docs[:5] if len(high_quality_docs) > 5 else high_quality_docs
-
-                    # 鈹€鈹€ LLM 鍒嗘瀽 鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
-                    t_llm = perf_counter()
-                    if not docs_for_llm:
+                        if raw_analysis and raw_analysis.strip():
+                            llm_status = "done"
+                        else:
+                            llm_status = "empty"
+                    except Exception:
                         raw_analysis = None
-                        llm_status = "no_quality_docs"
-                    else:
-                        try:
-                            raw_analysis = answer_question(
-                                question=request.query,
-                                pre_retrieved_docs=docs_for_llm
-                            )
-                            if raw_analysis and raw_analysis.strip():
-                                llm_status = "done"
-                            else:
-                                llm_status = "empty"
-                        except Exception:
-                            raw_analysis = None
-                            llm_status = "fail"
-                    llm_elapsed_ms = (perf_counter() - t_llm) * 1000
+                        llm_status = "fail"
+                llm_elapsed_ms = (perf_counter() - t_llm) * 1000
 
-                    return {
-                        "docs": docs,
-                        "used_fallback": used_fallback,
-                        "fallback_reason": fallback_reason,
-                        "docs_for_llm": docs_for_llm,
-                        "raw_analysis": raw_analysis,
-                        "llm_status": llm_status,
-                        "llm_elapsed_ms": llm_elapsed_ms,
-                    }
+                return {
+                    "docs": docs,
+                    "used_fallback": used_fallback,
+                    "fallback_reason": fallback_reason,
+                    "docs_for_llm": docs_for_llm,
+                    "raw_analysis": raw_analysis,
+                    "llm_status": llm_status,
+                    "llm_elapsed_ms": llm_elapsed_ms,
+                }
 
             loop = asyncio.get_running_loop()
             result = await loop.run_in_executor(None, _sync_retrieve_and_analyze)
@@ -1113,9 +1530,9 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
 
             if llm_status == "no_quality_docs":
                 analysis = (
-                    "Insufficient supporting evidence.\n\n"
-                    "The current library does not contain highly similar passages. "
-                    "The passages below are shown for reference only."
+                    "⚪ 缺乏支撑\n\n"
+                    "目前文献库中缺乏与该论点相似的文献片段。"
+                    "接下来展示的文献片段与原论点相似系数<0.7，仅供参考。"
                 )
                 _log("2", "/api/retrieve", request_id, S_NO_QUALITY_DOCS, "done",
                      elapsed_ms=0, analysis_len=len(analysis))
@@ -1136,12 +1553,12 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
                 except json.JSONDecodeError as je:
                     parse_elapsed = (perf_counter() - t_parse) * 1000
                     llm_status = "parse_fail"
-                    logger.warning(f"[/api/retrieve] LLM 杩斿洖闈?JSON 缁撴灉锛岃烦杩囪В鏋? {je}")
+                    logger.warning(f"[/api/retrieve] LLM 返回非 JSON 结果，跳过解析: {je}")
                     _log("2", "/api/retrieve", request_id, S_JSON_PARSE_FAIL, "fail",
                          elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
                          error_msg=_exc_summary(je))
             elif llm_status == "empty":
-                logger.warning("[/api/retrieve] LLM 杩斿洖绌哄唴瀹癸紝璺宠繃瑙ｆ瀽")
+                logger.warning("[/api/retrieve] LLM 返回空内容，跳过解析")
                 _log("2", "/api/retrieve", request_id, S_LLM_ANALYSIS_DONE, "empty",
                      elapsed_ms=llm_elapsed_ms, analysis_len=0)
             else:  # llm_status == "fail"
@@ -1175,7 +1592,7 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
             )
         except Exception as e:
             total_elapsed = (perf_counter() - t0) * 1000
-            logger.exception(f"[/api/retrieve] 妫€绱㈠紓甯? {e}")
+            logger.exception(f"[/api/retrieve] 检索异常: {e}")
             _log("2", "/api/retrieve", request_id, S_REQUEST_DONE, "fail",
                  elapsed_ms=total_elapsed, error_type=type(e).__name__,
                  error_msg=_exc_summary(e))
@@ -1184,7 +1601,7 @@ async def retrieve(request: RetrieveRequest, http_request: Request):
                     output={"status": "failed", "error_type": type(e).__name__},
                     metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
                 )
-            raise HTTPException(status_code=500, detail=f"妫€绱㈠け璐? {str(e)}")
+            raise HTTPException(status_code=500, detail=f"检索失败: {str(e)}")
 
 
 @app.post("/api/answer", response_model=AnswerResponse)
@@ -1192,23 +1609,194 @@ async def answer(request: AnswerRequest, http_request: Request):
     """Endpoint handler."""
     _ensure_runtime_ready(require_api_keys=True)
     if not request.question.strip():
-        raise HTTPException(status_code=422, detail="question 涓嶈兘涓虹┖")
+        raise HTTPException(status_code=422, detail="question 不能为空")
 
     request_id = _gen_request_id()
     t0 = perf_counter()
     question_len = len(request.question)
     paper_ids_count = len(request.paper_ids) if request.paper_ids else 0
     mode = request.mode
+    history = _sanitize_history_messages(request.history) if request.mode == "qa" else []
+    history_payload = [message.model_dump() for message in history]
     _log("3", "/api/answer", request_id, S_REQUEST_START, "start",
          elapsed_ms=0, mode=mode, question_len=question_len, paper_ids_count=paper_ids_count)
 
-    session_id, user_id = _langfuse_request_identity(http_request)
+    session_id, user_id = _request_identity(http_request)
     trace_metadata = {
         "request_id": request_id,
         "route": "/api/answer",
         "mode": mode,
         "paper_ids_count": paper_ids_count,
+        "history_messages_count": len(history),
     }
+
+    if request.mode == "qa" and _stream_accepts_ndjson(http_request):
+        async def stream_qa_events():
+            answer_text = ""
+            sources: list[SourceItem] = []
+            docs: list = []
+
+            with start_observation(
+                "api.answer",
+                input_payload={
+                    "question": request.question,
+                    "mode": request.mode,
+                    "paper_ids": request.paper_ids,
+                    "history": history_payload,
+                },
+                metadata=trace_metadata,
+                trace_id_seed=request_id,
+                session_id=session_id,
+                user_id=user_id,
+                tags=["api", "answer", "rag", request.mode, "stream"],
+            ) as trace_span:
+                try:
+                    yield _stream_event({
+                        "type": "start",
+                        "request_id": request_id,
+                        "mode": request.mode,
+                    })
+
+                    _log("3", "/api/answer", request_id, S_RETRIEVE_START, "start", elapsed_ms=0)
+                    t_retrieve = perf_counter()
+                    loop = asyncio.get_running_loop()
+                    result = await loop.run_in_executor(
+                        None,
+                        lambda: _sync_answer_search(
+                            request,
+                            request_id=request_id,
+                            session_id=session_id,
+                            user_id=user_id,
+                            trace_metadata=trace_metadata,
+                            paper_ids_count=paper_ids_count,
+                        ),
+                    )
+
+                    docs = result["docs"]
+                    used_fallback = result["used_fallback"]
+                    fallback_reason = result["fallback_reason"]
+                    retrieve_elapsed = (perf_counter() - t_retrieve) * 1000
+                    _log("3", "/api/answer", request_id, S_RETRIEVE_DONE, "done",
+                         elapsed_ms=retrieve_elapsed, docs_count=len(docs),
+                         used_fallback=used_fallback,
+                         fallback_reason=fallback_reason if used_fallback else None)
+
+                    yield _stream_event({
+                        "type": "retrieval",
+                        "docs_count": len(docs),
+                        "used_fallback": used_fallback,
+                    })
+
+                    if used_fallback and fallback_reason:
+                        yield _stream_event({
+                            "type": "warning",
+                            "message": f"重排序失败，已自动降级为纯向量检索：{fallback_reason}",
+                        })
+
+                    if not docs:
+                        answer_text = "The current document library does not contain enough relevant content to answer this question."
+                        yield _stream_event({"type": "content_delta", "delta": answer_text})
+                        yield _stream_event({"type": "sources", "sources": []})
+                        total_elapsed = (perf_counter() - t0) * 1000
+                        _log("3", "/api/answer", request_id, S_EMPTY_RETURN, "done",
+                             elapsed_ms=total_elapsed, reason="no_docs")
+                        _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
+                             elapsed_ms=total_elapsed, answer_len=len(answer_text), sources_count=0)
+                        if trace_span is not None:
+                            trace_span.update(output={"status": "empty", "docs_count": 0})
+                        yield _stream_event({"type": "done"})
+                        return
+
+                    chain = get_qa_stream_chain()
+                    _log("3", "/api/answer", request_id, S_QA_GENERATE_START, "start", elapsed_ms=0)
+                    t_generate = perf_counter()
+
+                    if hasattr(chain, "astream"):
+                        async for chunk in chain.astream({
+                            "documents": docs,
+                            "question": request.question,
+                            "history": history_payload,
+                        }):
+                            chunk_text = str(chunk)
+                            if not chunk_text:
+                                continue
+                            answer_text += chunk_text
+                            yield _stream_event({"type": "content_delta", "delta": chunk_text})
+                    else:
+                        raw_answer = await loop.run_in_executor(
+                            None,
+                            lambda: invoke_langchain_runnable(
+                                chain,
+                                {
+                                    "documents": docs,
+                                    "question": request.question,
+                                    "history": history_payload,
+                                },
+                                run_name="legal-rag-qa-generation",
+                                session_id=session_id,
+                                user_id=user_id,
+                                tags=["rag", "generation", "qa"],
+                                metadata={
+                                    "request_id": request_id,
+                                    "documents_count": len(docs),
+                                    "mode": request.mode,
+                                },
+                            ),
+                        )
+                        answer_text = raw_answer or ""
+                        if answer_text:
+                            yield _stream_event({"type": "content_delta", "delta": answer_text})
+
+                    generate_elapsed_ms = (perf_counter() - t_generate) * 1000
+                    _log("3", "/api/answer", request_id, S_QA_GENERATE_DONE, "done",
+                         elapsed_ms=generate_elapsed_ms, raw_answer_len=len(answer_text))
+
+                    sources = _build_sources_from_docs(docs)
+                    yield _stream_event({
+                        "type": "sources",
+                        "sources": [source.model_dump() for source in sources],
+                    })
+
+                    total_elapsed = (perf_counter() - t0) * 1000
+                    _log("3", "/api/answer", request_id, S_REQUEST_DONE, "done",
+                         elapsed_ms=total_elapsed,
+                         answer_len=len(answer_text),
+                         sources_count=len(sources))
+                    if trace_span is not None:
+                        trace_span.update(
+                            output={
+                                "status": "completed",
+                                "docs_count": len(docs),
+                                "answer_length": len(answer_text),
+                                "sources_count": len(sources),
+                            }
+                        )
+                    yield _stream_event({"type": "done"})
+                except Exception as e:
+                    total_elapsed = (perf_counter() - t0) * 1000
+                    logger.exception(f"[/api/answer] 流式生成异常: {e}")
+                    _log("3", "/api/answer", request_id, S_REQUEST_DONE, "fail",
+                         elapsed_ms=total_elapsed, error_type=type(e).__name__,
+                         error_msg=_exc_summary(e))
+                    if trace_span is not None:
+                        trace_span.update(
+                            output={"status": "failed", "error_type": type(e).__name__},
+                            metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
+                        )
+                    yield _stream_event({
+                        "type": "error",
+                        "message": f"生成中断：{_exc_summary(e, max_len=200)}",
+                    })
+                    yield _stream_event({"type": "done"})
+
+        return StreamingResponse(
+            stream_qa_events(),
+            media_type="application/x-ndjson",
+            headers={
+                "Cache-Control": "no-cache",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     with start_observation(
         "api.answer",
@@ -1216,6 +1804,7 @@ async def answer(request: AnswerRequest, http_request: Request):
             "question": request.question,
             "mode": request.mode,
             "paper_ids": request.paper_ids,
+            "history": history_payload,
         },
         metadata=trace_metadata,
         trace_id_seed=request_id,
@@ -1248,24 +1837,26 @@ async def answer(request: AnswerRequest, http_request: Request):
                         except Exception as rerank_err:
                             used_fallback = True
                             fallback_reason = _exc_summary(rerank_err)
-                            logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
+                            logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
                             with start_observation(
                                 "api.answer.vector-fallback",
                                 metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
                             ):
                                 docs = searcher.get_retriever().invoke(request.question)
+                            docs = searcher.hydrate_documents(docs)
                     else:
                         try:
                             docs = searcher.retrieve_and_rerank(request.question, request.paper_ids)
                         except Exception as rerank_err:
                             used_fallback = True
                             fallback_reason = _exc_summary(rerank_err)
-                            logger.warning(f"Reranker 澶辫触锛岄檷绾у埌绾悜閲忔绱? {rerank_err}")
+                            logger.warning(f"Reranker 失败，降级到纯向量检索: {rerank_err}")
                             with start_observation(
                                 "api.answer.vector-fallback",
                                 metadata={"request_id": request_id, "paper_ids_count": paper_ids_count},
                             ):
                                 all_docs = searcher.get_retriever().invoke(request.question)
+                            all_docs = searcher.hydrate_documents(all_docs)
                             docs = [
                                 doc for doc in all_docs
                                 if doc.metadata.get("paper_id") in request.paper_ids
@@ -1287,7 +1878,11 @@ async def answer(request: AnswerRequest, http_request: Request):
                         chain = get_qa_chain()
                         raw_answer = invoke_langchain_runnable(
                             chain,
-                            {"documents": docs, "question": request.question},
+                            {
+                                "documents": docs,
+                                "question": request.question,
+                                "history": history_payload,
+                            },
                             run_name="legal-rag-qa-generation",
                             session_id=session_id,
                             user_id=user_id,
@@ -1370,7 +1965,7 @@ async def answer(request: AnswerRequest, http_request: Request):
                      sources_count=len(sources))
             except json.JSONDecodeError as je:
                 parse_elapsed = (perf_counter() - t_parse) * 1000
-                logger.warning(f"[/api/answer] JSON 瑙ｆ瀽澶辫触锛屽師濮嬭緭鍑猴細{raw_answer[:500]}")
+                logger.warning(f"[/api/answer] JSON 解析失败，原始输出: {raw_answer[:500]}")
                 _log("3", "/api/answer", request_id, S_JSON_PARSE_FAIL, "fail",
                      elapsed_ms=parse_elapsed, error_type="JSONDecodeError",
                      error_msg=_exc_summary(je))
@@ -1398,7 +1993,7 @@ async def answer(request: AnswerRequest, http_request: Request):
 
         except Exception as e:
             total_elapsed = (perf_counter() - t0) * 1000
-            logger.exception(f"[/api/answer] 鐢熸垚寮傚父: {e}")
+            logger.exception(f"[/api/answer] 生成异常: {e}")
             _log("3", "/api/answer", request_id, S_REQUEST_DONE, "fail",
                  elapsed_ms=total_elapsed, error_type=type(e).__name__,
                  error_msg=_exc_summary(e))
@@ -1407,7 +2002,7 @@ async def answer(request: AnswerRequest, http_request: Request):
                     output={"status": "failed", "error_type": type(e).__name__},
                     metadata={**trace_metadata, "error_message": _exc_summary(e, max_len=200)},
                 )
-            raise HTTPException(status_code=500, detail=f"鐢熸垚澶辫触: {str(e)}")
+            raise HTTPException(status_code=500, detail=f"生成失败: {str(e)}")
 
 
 # 鈹€鈹€ 鏂囨。搴撴帴鍙?鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€鈹€
@@ -1450,7 +2045,7 @@ async def list_documents():
                 added_date = ""
 
             # 鍘绘帀 .pdf 鍚庣紑浣滀负鏍囬
-            title = info.get("original_filename", "鏈煡鏂囦欢")
+            title = info.get("original_filename", "未知文件")
             if title.lower().endswith(".pdf"):
                 title = title[:-4]
 
@@ -1467,8 +2062,8 @@ async def list_documents():
         return DocumentLibraryResponse(folders=folders, documents=documents)
 
     except Exception as e:
-        logger.exception(f"[/api/documents] 鑾峰彇鏂囨。鍒楄〃寮傚父: {e}")
-        raise HTTPException(status_code=500, detail=f"鑾峰彇鏂囨。鍒楄〃澶辫触: {str(e)}")
+        logger.exception(f"[/api/documents] 获取文档列表异常: {e}")
+        raise HTTPException(status_code=500, detail=f"获取文档列表失败: {str(e)}")
 
 
 @app.post("/api/upload", response_model=UploadResponse)
@@ -1634,24 +2229,24 @@ async def api_create_folder(request: CreateFolderRequest):
             children=[],
         )
     except Exception as e:
-        logger.exception(f"[/api/folders POST] 鍒涘缓鏂囦欢澶瑰紓甯? {e}")
+        logger.exception(f"[/api/folders POST] 创建文件夹异常: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.patch("/api/folders/{folder_id}", response_model=FolderNode)
 async def api_rename_folder(folder_id: str, request: RenameFolderRequest):
-    """閲嶅懡鍚嶆枃浠跺す銆?
+    """重命名文件夹。
 
     Args:
-        folder_id: 鏂囦欢澶?ID
-        request.name: 鏂板悕绉?
+        folder_id: 文件夹 ID
+        request.name: 新名称
 
     Returns:
-        鏇存柊鍚庣殑 folder 瀵硅薄
+        更新后的 folder 对象
 
     Raises:
-        400: 灏濊瘯閲嶅懡鍚嶇郴缁熸枃浠跺す
-        404: 鏂囦欢澶逛笉瀛樺湪
+        400: 尝试重命名系统文件夹
+        404: 文件夹不存在
     """
     try:
         folder = rename_folder(folder_id, request.name)
@@ -1667,7 +2262,7 @@ async def api_rename_folder(folder_id: str, request: RenameFolderRequest):
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/folders/{folder_id} PATCH] 閲嶅懡鍚嶅紓甯? {e}")
+        logger.exception(f"[/api/folders/{folder_id} PATCH] 重命名异常: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1683,7 +2278,7 @@ async def api_delete_folder(folder_id: str):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/folders/{folder_id} DELETE] 鍒犻櫎寮傚父: {e}")
+        logger.exception(f"[/api/folders/{folder_id} DELETE] 删除异常: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1691,17 +2286,17 @@ async def api_delete_folder(folder_id: str):
 
 @app.patch("/api/documents/{paper_id}/folder")
 async def api_move_paper(paper_id: str, request: MovePaperRequest):
-    """灏嗘枃妗ｇЩ鍏ユ寚瀹氭枃浠跺す銆?
+    """将文档移动到指定文件夹。
 
     Args:
-        paper_id: 鏂囨。 ID
-        request.folder_id: 鐩爣鏂囦欢澶?ID
+        paper_id: 文档 ID
+        request.folder_id: 目标文件夹 ID
 
     Returns:
-        鏇存柊鍚庣殑 paper 瀵硅薄
+        更新后的 paper 对象
 
     Raises:
-        404: paper_id 鎴?folder_id 涓嶅瓨鍦?
+        404: paper_id 或 folder_id 不存在
     """
     try:
         paper = move_paper_to_folder(paper_id, request.folder_id)
@@ -1711,7 +2306,7 @@ async def api_move_paper(paper_id: str, request: MovePaperRequest):
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
     except Exception as e:
-        logger.exception(f"[/api/documents/{paper_id}/folder PATCH] 绉诲姩鏂囨。寮傚父: {e}")
+        logger.exception(f"[/api/documents/{paper_id}/folder PATCH] 移动文档异常: {e}")
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -1992,4 +2587,3 @@ if __name__ == "__main__":
     from dev_runner import main
 
     main()
-
