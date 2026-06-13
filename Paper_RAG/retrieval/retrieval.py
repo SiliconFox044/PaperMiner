@@ -33,6 +33,25 @@ S_RERANK = "rerank"
 RUNTIME_PATHS = ensure_runtime_environment()
 
 
+def _merge_payload_metadata(docs: List[Document], payload_by_id: dict) -> List[Document]:
+    """Merge Qdrant top-level payload fields into LangChain Document metadata."""
+    for doc in docs:
+        point_id = doc.metadata.get("_id")
+        if point_id is None:
+            continue
+
+        payload = payload_by_id.get(str(point_id)) or {}
+        nested_metadata = payload.get("metadata")
+        if isinstance(nested_metadata, dict):
+            doc.metadata.update(nested_metadata)
+
+        for key in ("paper_id", "source_file", "chunk_index", "headings"):
+            if key in payload and key not in doc.metadata:
+                doc.metadata[key] = payload[key]
+
+    return docs
+
+
 @observe(name="siliconflow-rerank", capture_input=False, capture_output=False)
 def _siliconflow_rerank(query: str, docs: List[Document], top_n: int) -> List[Document]:
     """调用硅基流动 API 对文档重排序。
@@ -155,6 +174,33 @@ class VectorSearchWithReranker:
             search_kwargs=self.search_kwargs
         )
 
+    def hydrate_documents(self, docs: List[Document]) -> List[Document]:
+        """补齐 Qdrant payload 中的来源、paper_id 等 metadata。
+
+        当前项目的预计算 embedding 入库路径历史上把 source_file/paper_id
+        写在 Qdrant payload 顶层，而 langchain-qdrant 默认只读取 payload["metadata"]。
+        这里用点 ID 取回原始 payload，并兼容新旧两种结构。
+        """
+        point_ids = [doc.metadata.get("_id") for doc in docs if doc.metadata.get("_id") is not None]
+        if not point_ids:
+            return docs
+
+        try:
+            points = self.client.retrieve(
+                collection_name=self.collection_name,
+                ids=point_ids,
+                with_payload=True,
+                with_vectors=False,
+            )
+        except Exception as exc:
+            logger(module="retrieval", api="hydrate_documents", stage="payload_retrieve",
+                   status="fail", elapsed_ms=0, error_type=type(exc).__name__,
+                   error_msg=str(exc)[:120])
+            return docs
+
+        payload_by_id = {str(point.id): point.payload or {} for point in points}
+        return _merge_payload_metadata(docs, payload_by_id)
+
     @observe(name="retrieve-and-rerank", capture_input=False, capture_output=False)
     def retrieve_and_rerank(
         self,
@@ -209,6 +255,8 @@ class VectorSearchWithReranker:
                 docs = self.vector_store.similarity_search(query, k=k)
             if vector_span is not None:
                 vector_span.update(output={"docs_count": len(docs)})
+
+        docs = self.hydrate_documents(docs)
 
         vector_elapsed = round((time.perf_counter() - t0) * 1000, 2)
         logger(module="retrieval", api="retrieve_and_rerank", stage="vector_search_done",

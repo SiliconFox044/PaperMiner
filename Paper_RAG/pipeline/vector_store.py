@@ -198,12 +198,18 @@ def add_chunks_to_vector_store(
 
         points = []
         for doc, vector in zip(documents, embeddings):
+            metadata_payload = {
+                **doc.metadata,
+                "paper_id": paper_id,
+                "source_file": source_filename,
+            }
             points.append(
                 models.PointStruct(
                     id=str(uuid.uuid4()),
                     vector=vector,
                     payload={
-                        **doc.metadata,
+                        **metadata_payload,
+                        "metadata": metadata_payload,
                         "page_content": doc.page_content,
                     },
                 )
@@ -283,15 +289,19 @@ def embed_and_store(
 
     points = []
     for doc, vector in zip(documents, vectors):
+        metadata_payload = {
+            **doc.metadata,
+            "paper_id": paper_id,
+            "source_file": source_filename,
+        }
         points.append(
             qdrant_models.PointStruct(
                 id=str(uuid.uuid4()),
                 vector=vector,
                 payload={
-                    **doc.metadata,
+                    **metadata_payload,
+                    "metadata": metadata_payload,
                     "page_content": doc.page_content,
-                    "paper_id": paper_id,
-                    "source_file": source_filename,  # 与 server.py 读取字段名保持一致
                 }
             )
         )

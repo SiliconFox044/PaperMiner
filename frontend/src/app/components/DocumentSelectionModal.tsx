@@ -17,6 +17,7 @@ import {
   FileText,
 } from "lucide-react";
 import { cn } from "./ui/utils";
+import type { DocumentRecord, DocumentStatus, FolderNode } from "../api";
 
 interface DocumentSelectionModalProps {
   isOpen: boolean;
@@ -26,22 +27,25 @@ interface DocumentSelectionModalProps {
   onConfirm: (selectedIds: string[]) => void;
 }
 
-/** 弹窗内部树节点 */
-interface ModalTreeNode {
-  id: string;
-  name: string;
-  type: "folder" | "file";
-  children?: ModalTreeNode[];
-  /** 仅 file 节点有 */
-  filename?: string;
-  status?: "queued" | "processing" | "ready";
-}
+type ModalTreeNode =
+  | {
+      id: string;
+      name: string;
+      type: "folder";
+      children: ModalTreeNode[];
+    }
+  | {
+      id: string;
+      name: string;
+      type: "file";
+      status: DocumentStatus;
+    };
 
 function buildModalTree(
-  folders: import("../api").FolderNode[],
-  documents: import("../api").DocumentRecord[]
+  folders: FolderNode[],
+  documents: DocumentRecord[]
 ): ModalTreeNode[] {
-  const mapFolder = (f: import("../api").FolderNode): ModalTreeNode => {
+  const mapFolder = (f: FolderNode): ModalTreeNode => {
     const childFolderNodes = (f.children || []).map(mapFolder);
     const fileNodes: ModalTreeNode[] = documents
       .filter((d) => d.folder_id === f.id)
@@ -63,12 +67,8 @@ function buildModalTree(
   return folders.map(mapFolder);
 }
 
-/** 递归收集节点下所有 ready 文件的 filename */
-function collectReadyFilenames(node: ModalTreeNode): string[] {
-  if (node.type === "file") {
-    return node.status === "ready" && node.filename ? [node.filename] : [];
-  }
-  return (node.children || []).flatMap(collectReadyFilenames);
+function isReadyFile(node: ModalTreeNode): boolean {
+  return node.type === "file" && node.status === "ready";
 }
 
 /** 计算文件夹节点的半选/全选状态（使用递归 map，与 handleToggle 一致） */
@@ -78,7 +78,7 @@ function calcChecked(
   folderToFilesMap: Record<string, Set<string>>
 ): boolean | "indeterminate" {
   if (node.type === "file") {
-    if (node.status === "queued" || node.status === "processing") return false;
+    if (!isReadyFile(node)) return false;
     return selectedIds.has(node.id) ? true : false;
   }
 
@@ -94,7 +94,7 @@ function calcChecked(
   return "indeterminate";
 }
 
-function ModalTreeNode({
+function ModalTreeNodeRow({
   node,
   selectedIds,
   onToggle,
@@ -108,11 +108,11 @@ function ModalTreeNode({
   const [expanded, setExpanded] = useState(false);
 
   const isFolder = node.type === "folder";
-  const isProcessing =
-    node.type === "file" && (node.status === "queued" || node.status === "processing");
+  const readyIds = isFolder ? folderToFilesMap[node.id] || new Set() : new Set<string>();
+  const isDisabled = isFolder ? readyIds.size === 0 : !isReadyFile(node);
   const checked = isFolder
     ? calcChecked(node, selectedIds, folderToFilesMap)
-    : isProcessing
+    : isDisabled
     ? false
     : selectedIds.has(node.id);
 
@@ -121,8 +121,8 @@ function ModalTreeNode({
       <div
         className={cn(
           "flex items-center gap-2 px-4 py-2 hover:bg-[#EDF2F9] transition-colors",
-          checked === true && !isProcessing ? "bg-[#EDF2F9]" : "",
-          isProcessing ? "opacity-50" : ""
+          checked === true && !isDisabled ? "bg-[#EDF2F9]" : "",
+          isDisabled ? "opacity-50" : ""
         )}
       >
         {isFolder ? (
@@ -139,8 +139,8 @@ function ModalTreeNode({
 
         <Checkbox
           checked={checked}
-          disabled={isProcessing}
-          onCheckedChange={() => !isProcessing && onToggle(node)}
+          disabled={isDisabled}
+          onCheckedChange={() => !isDisabled && onToggle(node)}
           className="flex-shrink-0"
         />
 
@@ -154,7 +154,7 @@ function ModalTreeNode({
           <FileText className="w-4 h-4 text-muted-foreground flex-shrink-0" />
         )}
 
-        <span className={cn("truncate text-[15px]", isProcessing ? "text-muted-foreground" : "")}>
+        <span className={cn("truncate text-[15px]", isDisabled ? "text-muted-foreground" : "")}>
           {node.name}
         </span>
       </div>
@@ -162,7 +162,7 @@ function ModalTreeNode({
       {expanded && isFolder && node.children && node.children.length > 0 && (
         <div className="ml-4">
           {node.children.map((child) => (
-            <ModalTreeNode
+            <ModalTreeNodeRow
               key={child.id}
               node={child}
               selectedIds={selectedIds}
@@ -190,7 +190,7 @@ export function DocumentSelectionModal({
     [documents]
   );
 
-  const allReadyIds = useMemo(
+  const allReadyIds = useMemo<Set<string>>(
     () => new Set(readyFiles.map((f) => f.id)),
     [readyFiles]
   );
@@ -211,7 +211,7 @@ export function DocumentSelectionModal({
       if (initialSelectedIds.length === 0) {
         setLocalSelectedIds(new Set(allReadyIds));
       } else {
-        setLocalSelectedIds(new Set(initialSelectedIds));
+        setLocalSelectedIds(new Set(initialSelectedIds.filter((id) => allReadyIds.has(id))));
       }
       setInitialized(true);
     } else {
@@ -232,12 +232,14 @@ export function DocumentSelectionModal({
 
     const collect = (node: ModalTreeNode): Set<string> => {
       const fileIds = new Set<string>();
-      if (node.type === "file" && node.status === "ready") {
+      if (isReadyFile(node)) {
         fileIds.add(node.id);
       }
-      for (const child of node.children || []) {
-        const childIds = collect(child);
-        childIds.forEach((id) => fileIds.add(id));
+      if (node.type === "folder") {
+        for (const child of node.children) {
+          const childIds = collect(child);
+          childIds.forEach((id) => fileIds.add(id));
+        }
       }
       map[node.id] = fileIds;
       return fileIds;
@@ -261,7 +263,9 @@ export function DocumentSelectionModal({
           ids.forEach((id) => next.add(id));
         }
       } else {
-        if (next.has(node.id)) {
+        if (!isReadyFile(node)) {
+          next.delete(node.id);
+        } else if (next.has(node.id)) {
           next.delete(node.id);
         } else {
           next.add(node.id);
@@ -282,11 +286,14 @@ export function DocumentSelectionModal({
   };
 
   const handleConfirm = () => {
+    const selectedReadyIds: string[] = Array.from(localSelectedIds).filter((id) =>
+      allReadyIds.has(id)
+    );
     // 契约：selectedIds.length === readyFiles.length → 传递 []（全选）
-    if (localSelectedIds.size === readyFiles.length) {
+    if (selectedReadyIds.length === readyFiles.length) {
       onConfirm([]);
     } else {
-      onConfirm(Array.from(localSelectedIds));
+      onConfirm(selectedReadyIds);
     }
     setTimeout(() => {
       (document.activeElement as HTMLElement | null)?.blur?.();
@@ -322,7 +329,7 @@ export function DocumentSelectionModal({
             </div>
           ) : (
             tree.map((node) => (
-              <ModalTreeNode
+              <ModalTreeNodeRow
                 key={node.id}
                 node={node}
                 selectedIds={localSelectedIds}

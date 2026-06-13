@@ -8,6 +8,8 @@ import {
   fetchQaHistory,
   saveQaCurrent,
   saveQaHistory,
+  streamAnswer,
+  type HistoryMessage,
   type SessionHistory,
   type Source,
 } from "../api";
@@ -23,11 +25,66 @@ interface Session {
   id: string;
   title: string;
   createdAt: number;
+  memoryAnchorId?: string | null;
+  memoryScopeSignature?: string | null;
   messages: Message[];
   isEditing?: boolean;
 }
 
 interface KnowledgeQAProps {}
+
+const MAX_HISTORY_TURNS = 5;
+
+function getScopeSignature(scopeIds: string[]): string {
+  if (scopeIds.length === 0) {
+    return "__all__";
+  }
+  return [...scopeIds].sort().join("|");
+}
+
+function isValidHistoryAssistantMessage(message: Message): boolean {
+  const content = message.content.trim();
+  if (!content) {
+    return false;
+  }
+  return !content.startsWith("出错：");
+}
+
+function buildHistoryPayload(messages: Message[], memoryAnchorId?: string | null): HistoryMessage[] {
+  const anchorValue = memoryAnchorId ? Number.parseInt(memoryAnchorId, 10) : Number.NaN;
+  const scopedMessages = Number.isFinite(anchorValue)
+    ? messages.filter((message) => Number.parseInt(message.id, 10) >= anchorValue)
+    : messages;
+
+  const turns: Array<[Message, Message]> = [];
+  let pendingUser: Message | null = null;
+
+  for (const message of scopedMessages) {
+    const trimmed = message.content.trim();
+    if (!trimmed) {
+      continue;
+    }
+
+    if (message.type === "user") {
+      pendingUser = { ...message, content: trimmed };
+      continue;
+    }
+
+    if (!pendingUser || !isValidHistoryAssistantMessage(message)) {
+      continue;
+    }
+
+    turns.push([pendingUser, { ...message, content: trimmed }]);
+    pendingUser = null;
+  }
+
+  return turns
+    .slice(-MAX_HISTORY_TURNS)
+    .flatMap(([userMessage, assistantMessage]) => ([
+      { role: "user", content: userMessage.content },
+      { role: "assistant", content: assistantMessage.content },
+    ] satisfies HistoryMessage[]));
+}
 
 function SourcePanel({ sources }: { sources: Source[] }) {
   const [expanded, setExpanded] = useState(false);
@@ -115,6 +172,8 @@ export function KnowledgeQA() {
     sessionId: string;
   } | null>(null);
 
+  const currentScopeSignature = getScopeSignature(selectedScope);
+
   // 从 sessions 派生当前会话和消息列表
   const currentSession = sessions.find((s: Session) => s.id === currentSessionId) ?? null;
   const messages = currentSession?.messages ?? [];
@@ -133,6 +192,8 @@ export function KnowledgeQA() {
       id: Date.now().toString(),
       title: "新对话",
       createdAt: Date.now(),
+      memoryAnchorId: null,
+      memoryScopeSignature: currentScopeSignature,
       messages: [],
     };
     const updated = [newSession, ...sessions];
@@ -185,6 +246,8 @@ export function KnowledgeQA() {
         id: Date.now().toString(),
         title: "新对话",
         createdAt: Date.now(),
+        memoryAnchorId: null,
+        memoryScopeSignature: currentScopeSignature,
         messages: [],
       };
       activeSessions = [newSession, ...sessions];
@@ -200,6 +263,21 @@ export function KnowledgeQA() {
       content: input,
     };
 
+    const targetSession = activeSessions.find((s: Session) => s.id === activeSessionId) ?? null;
+    const needsMemoryBootstrap = Boolean(
+      targetSession
+      && targetSession.messages.length > 0
+      && !targetSession.memoryScopeSignature
+    );
+    const scopeChanged = Boolean(
+      targetSession
+      && targetSession.memoryScopeSignature
+      && targetSession.memoryScopeSignature !== currentScopeSignature
+    );
+    const history = needsMemoryBootstrap || scopeChanged || !targetSession
+      ? []
+      : buildHistoryPayload(targetSession.messages, targetSession.memoryAnchorId);
+
     // 追加 user message，同步 title
     const withUser = activeSessions.map((s: Session) => {
       if (s.id !== activeSessionId) return s;
@@ -207,7 +285,15 @@ export function KnowledgeQA() {
       const title = s.title === "新对话" && newMessages.length === 1
         ? input.slice(0, 20)
         : s.title;
-      return { ...s, messages: newMessages, title };
+      return {
+        ...s,
+        title,
+        messages: newMessages,
+        memoryAnchorId: needsMemoryBootstrap || scopeChanged || !s.memoryAnchorId
+          ? userMessage.id
+          : s.memoryAnchorId,
+        memoryScopeSignature: currentScopeSignature,
+      };
     });
     persistSessions(withUser);
 
@@ -231,28 +317,66 @@ export function KnowledgeQA() {
     setSessions(withPlaceholder);
 
     try {
-      const res = await fetch(`/api/answer`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(activeSessionId ? { "X-Langfuse-Session-Id": activeSessionId } : {}),
-        },
-        body: JSON.stringify({
-          question: userMessage.content,
-          paper_ids: selectedScope.length > 0 ? selectedScope : undefined,
+      const targetSessionId = activeSessionId;
+      let answerText = "";
+      let answerSources: Source[] = [];
+
+      const updatePlaceholder = (content: string, sources: Source[]) => {
+        setSessions((prev: Session[]) =>
+          prev.map((s: Session) => {
+            if (s.id !== targetSessionId) return s;
+            return {
+              ...s,
+              messages: s.messages.map((m: Message) =>
+                m.id === assistantId
+                  ? { ...m, content, sources }
+                  : m
+              ),
+            };
+          })
+        );
+      };
+
+      const appendNotice = (message: string) => {
+        const notice = answerText
+          ? `\n\n> 系统提示：${message}`
+          : `> 系统提示：${message}\n\n`;
+        answerText += notice;
+        updatePlaceholder(answerText, answerSources);
+      };
+
+      await streamAnswer(
+        userMessage.content,
+        selectedScope.length > 0 ? selectedScope : [],
+        {
+          history,
           mode: "qa",
-        }),
-      });
-
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-
-      const data = await res.json();
-      const answerText = data.answer ?? "";
-      const answerSources: Source[] = data.sources ?? [];
+          sessionId: targetSessionId,
+          onEvent: (event) => {
+            if (event.type === "content_delta") {
+              answerText += event.delta;
+              updatePlaceholder(answerText, answerSources);
+              return;
+            }
+            if (event.type === "sources") {
+              answerSources = event.sources ?? [];
+              updatePlaceholder(answerText, answerSources);
+              return;
+            }
+            if (event.type === "warning") {
+              appendNotice(event.message);
+              return;
+            }
+            if (event.type === "error") {
+              appendNotice(event.message);
+            }
+          },
+        }
+      );
 
       persistSessions((prev: Session[]) =>
         prev.map((s: Session) => {
-          if (s.id !== activeSessionId) return s;
+          if (s.id !== targetSessionId) return s;
           return {
             ...s,
             messages: s.messages.map((m: Message) =>
@@ -380,7 +504,7 @@ export function KnowledgeQA() {
       {/* 右侧 - 聊天区域 */}
       <div className="flex-1 flex flex-col">
         <div className="flex-1 overflow-y-auto bg-[#fefdf6]">
-          <div className="max-w-3xl mx-auto px-12 py-12">
+          <div className="w-[min(88%,110rem)] max-w-none mx-auto px-4 sm:px-6 lg:px-8 py-12">
             {messages.length === 0 ? (
               <div className="h-full flex items-center justify-center text-muted-foreground text-sm">
                 输入问题，答案马上就到...
@@ -414,7 +538,7 @@ export function KnowledgeQA() {
         </div>
 
         <div className="border-t border-border py-6 bg-[#fefdf6]">
-          <div className="flex items-center gap-4 px-8">
+          <div className="w-[min(88%,110rem)] max-w-none mx-auto flex items-center gap-4 px-4 sm:px-6 lg:px-8">
             {/* 范围指示器 */}
             <button
               onClick={() => setScopeModalOpen(true)}

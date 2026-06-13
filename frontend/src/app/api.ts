@@ -26,6 +26,24 @@ export interface AnswerResponse {
   sources: Source[];
 }
 
+export type AnswerStreamEvent =
+  | { type: "start"; request_id: string; mode: string }
+  | { type: "retrieval"; docs_count: number; used_fallback: boolean }
+  | { type: "warning"; message: string }
+  | { type: "content_delta"; delta: string }
+  | { type: "sources"; sources: Source[] }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
+export type RetrieveStreamEvent =
+  | { type: "start"; request_id: string }
+  | { type: "retrieval"; results: RetrievedDocument[]; used_fallback: boolean }
+  | { type: "warning"; message: string }
+  | { type: "content_delta"; delta: string }
+  | { type: "sources"; sources: Source[] }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
 export interface FolderNode {
   id: string;
   name: string;
@@ -115,6 +133,8 @@ export interface SessionHistory {
   id: string;
   title: string;
   createdAt: number;
+  memoryAnchorId?: string | null;
+  memoryScopeSignature?: string | null;
   messages: Array<{
     id: string;
     type: "user" | "assistant";
@@ -124,12 +144,17 @@ export interface SessionHistory {
   isEditing?: boolean;
 }
 
+export interface HistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
 export interface OpinionHistoryItem {
   id: string;
   query: string;
   results: RetrievedDocument[];
   analysis: string | null;
-  analysis_sources: Record<string, unknown>[] | null;
+  analysis_sources: Source[] | null;
   topK: number;
   timestamp: number;
 }
@@ -235,7 +260,7 @@ export async function fetchRetrieve(
 ): Promise<{
   results: RetrievedDocument[];
   analysis: string | null;
-  analysis_sources: Record<string, unknown>[] | null;
+  analysis_sources: Source[] | null;
 }> {
   const body: Record<string, unknown> = {
     query,
@@ -247,9 +272,75 @@ export async function fetchRetrieve(
   const data = await post<{
     results: RetrievedDocument[];
     analysis: string | null;
-    analysis_sources: Record<string, unknown>[] | null;
+    analysis_sources: Source[] | null;
   }>("/api/retrieve", body);
   return data;
+}
+
+export async function streamRetrieve(
+  query: string,
+  topK: number = 5,
+  paperIds: string[] = [],
+  options: {
+    onEvent: (event: RetrieveStreamEvent) => void;
+    signal?: AbortSignal;
+  }
+): Promise<void> {
+  const { onEvent, signal } = options;
+  const res = await fetch(apiUrl("/api/retrieve"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "application/x-ndjson",
+      "X-Response-Mode": "stream",
+    },
+    body: JSON.stringify({
+      query,
+      top_k: topK,
+      paper_ids: paperIds,
+    }),
+    signal,
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const json = await res.json();
+      if (json && typeof json === "object" && "detail" in json) {
+        message = (json as { detail: string }).detail;
+      }
+    } catch {
+      // 使用状态文本作为回退
+    }
+    throw new Error(message);
+  }
+
+  if (!res.body) {
+    throw new Error("当前环境不支持流式响应");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      onEvent(JSON.parse(trimmed) as RetrieveStreamEvent);
+    }
+  }
+
+  buffer += decoder.decode();
+  const trailing = buffer.trim();
+  if (trailing) {
+    onEvent(JSON.parse(trailing) as RetrieveStreamEvent);
+  }
 }
 
 /**
@@ -259,13 +350,83 @@ export async function fetchRetrieve(
 export async function fetchAnswer(
   question: string,
   paperIds: string[] = [],
-  mode: string = "qa"
+  mode: string = "qa",
+  history: HistoryMessage[] = []
 ): Promise<{ answer: string; sources: Source[] }> {
   return post<{ answer: string; sources: Source[] }>("/api/answer", {
     question,
     paper_ids: paperIds,
     mode,
+    history,
   });
+}
+
+export async function streamAnswer(
+  question: string,
+  paperIds: string[] = [],
+  options: {
+    history?: HistoryMessage[];
+    mode?: string;
+    sessionId?: string | null;
+    onEvent: (event: AnswerStreamEvent) => void;
+  }
+): Promise<void> {
+  const { history = [], mode = "qa", sessionId, onEvent } = options;
+  const res = await fetch(apiUrl("/api/answer"), {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "application/x-ndjson",
+      "X-Response-Mode": "stream",
+      ...(sessionId ? { "X-Session-Id": sessionId } : {}),
+    },
+    body: JSON.stringify({
+      question,
+      paper_ids: paperIds,
+      mode,
+      history,
+    }),
+  });
+
+  if (!res.ok) {
+    let message = `HTTP ${res.status}`;
+    try {
+      const json = await res.json();
+      if (json && typeof json === "object" && "detail" in json) {
+        message = (json as { detail: string }).detail;
+      }
+    } catch {
+      // 使用状态文本作为回退
+    }
+    throw new Error(message);
+  }
+
+  if (!res.body) {
+    throw new Error("当前环境不支持流式响应");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      onEvent(JSON.parse(trimmed) as AnswerStreamEvent);
+    }
+  }
+
+  buffer += decoder.decode();
+  const trailing = buffer.trim();
+  if (trailing) {
+    onEvent(JSON.parse(trailing) as AnswerStreamEvent);
+  }
 }
 
 /**

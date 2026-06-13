@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
 import {
   ChevronRight,
   ChevronDown,
@@ -74,7 +74,10 @@ function StatusIcon({
           <TooltipTrigger asChild>
             <XCircle
               className="w-4 h-4 text-red-500 cursor-pointer"
-              onClick={onRetry}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetry?.();
+              }}
             />
           </TooltipTrigger>
           <TooltipContent>点击重试解析</TooltipContent>
@@ -89,7 +92,10 @@ function StatusIcon({
           <TooltipTrigger asChild>
             <XCircle
               className="w-4 h-4 text-orange-500 cursor-pointer"
-              onClick={onRetryDelete}
+              onClick={(e) => {
+                e.stopPropagation();
+                onRetryDelete?.();
+              }}
             />
           </TooltipTrigger>
           <TooltipContent>点击重试删除</TooltipContent>
@@ -454,10 +460,12 @@ export function DocumentLibrary({
   const [error, setError] = useState<string | null>(null);
   const [uploadStatus, setUploadStatus] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [draggedDocId, setDraggedDocId] = useState<string | null>(null);
+  const [draggedDocIds, setDraggedDocIds] = useState<Set<string>>(new Set());
   const [dragOverFolderId, setDragOverFolderId] = useState<string | null>(null);
   const [dragEnterCount, setDragEnterCount] = useState<Record<string, number>>({});
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(new Set());
+  const [activeDocId, setActiveDocId] = useState<string | null>(null);
+  const [selectionAnchorDocId, setSelectionAnchorDocId] = useState<string | null>(null);
 
   // 删除确认对话框
   const [deleteTarget, setDeleteTarget] = useState<{
@@ -485,6 +493,7 @@ export function DocumentLibrary({
   };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragPreviewRef = useRef<HTMLDivElement | null>(null);
 
   // 挂载时加载文档
   useEffect(() => {
@@ -493,6 +502,10 @@ export function DocumentLibrary({
       // 组件卸载时清理所有正在进行的轮询
       pollingIntervalsRef.current.forEach((intervalId) => clearInterval(intervalId));
       pollingIntervalsRef.current.clear();
+      if (dragPreviewRef.current) {
+        dragPreviewRef.current.remove();
+        dragPreviewRef.current = null;
+      }
     };
   }, []);
 
@@ -524,6 +537,13 @@ export function DocumentLibrary({
       setDocuments(allDocuments);
     }
   }, [selectedFolderId, allDocuments]);
+
+  useEffect(() => {
+    setSelectedDocIds(new Set());
+    setActiveDocId(null);
+    setSelectionAnchorDocId(null);
+    setDraggedDocIds(new Set());
+  }, [selectedFolderId]);
 
   // ── 轮询清理 ref ────────────────────────────────────────────────────────────
   const pollingIntervalsRef = useRef<Map<string, ReturnType<typeof setInterval>>>(new Map());
@@ -572,7 +592,8 @@ export function DocumentLibrary({
     setUploadStatus(null);
 
     try {
-      for (const file of Array.from(files)) {
+      const uploadFiles: File[] = Array.from(files);
+      for (const file of uploadFiles) {
         const result = await fetchUpload(file);
         setUploadStatus(`已上传：${file.name}`);
 
@@ -688,18 +709,82 @@ export function DocumentLibrary({
     }
   };
 
-  // 切换单个复选框
-  const toggleSelectDoc = (id: string) => {
-    setSelectedDocIds(prev => {
-      const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
-      return next;
-    });
+  const selectSingleDoc = (docId: string) => {
+    setSelectedDocIds(new Set([docId]));
+    setActiveDocId(docId);
+    setSelectionAnchorDocId(docId);
+  };
+
+  const toggleDocSelection = (docId: string) => {
+    const next = new Set(selectedDocIds);
+    if (next.has(docId)) {
+      next.delete(docId);
+    } else {
+      next.add(docId);
+    }
+
+    setSelectedDocIds(next);
+    setActiveDocId(next.size > 0 ? docId : null);
+    setSelectionAnchorDocId(docId);
+  };
+
+  const selectDocRange = (docId: string) => {
+    const anchorId = selectionAnchorDocId ?? activeDocId ?? docId;
+    const anchorIndex = documents.findIndex((doc) => doc.id === anchorId);
+    const targetIndex = documents.findIndex((doc) => doc.id === docId);
+
+    if (anchorIndex === -1 || targetIndex === -1) {
+      selectSingleDoc(docId);
+      return;
+    }
+
+    const [start, end] =
+      anchorIndex < targetIndex ? [anchorIndex, targetIndex] : [targetIndex, anchorIndex];
+    const rangeIds = documents.slice(start, end + 1).map((doc) => doc.id);
+
+    setSelectedDocIds(new Set(rangeIds));
+    setActiveDocId(docId);
+    setSelectionAnchorDocId(anchorId);
+  };
+
+  const handleDocumentClick = (e: React.MouseEvent<HTMLDivElement>, docId: string) => {
+    if (e.shiftKey) {
+      selectDocRange(docId);
+      return;
+    }
+
+    if (e.metaKey || e.ctrlKey) {
+      toggleDocSelection(docId);
+      return;
+    }
+
+    selectSingleDoc(docId);
+  };
+
+  const handleDocumentContextMenu = (docId: string) => {
+    if (!selectedDocIds.has(docId)) {
+      selectSingleDoc(docId);
+      return;
+    }
+
+    setActiveDocId(docId);
+  };
+
+  const handleDocumentDoubleClick = (docId: string) => {
+    // 预留给后续 PDF 预览 / 打开文献功能。
+    setActiveDocId(docId);
+  };
+
+  const removeDocIdsFromSelection = (ids: string[]) => {
+    const removedIds = new Set(ids);
+    setSelectedDocIds((prev) => new Set(Array.from(prev).filter((id) => !removedIds.has(id))));
+    setActiveDocId((prev) => (prev && removedIds.has(prev) ? null : prev));
+    setSelectionAnchorDocId((prev) => (prev && removedIds.has(prev) ? null : prev));
   };
 
   // 批量删除
   const handleBatchDelete = async () => {
-    const ids = Array.from(selectedDocIds);
+    const ids: string[] = Array.from(selectedDocIds);
     if (ids.length === 0) return;
 
     try {
@@ -724,11 +809,7 @@ export function DocumentLibrary({
       }
 
       // 清除已成功删除条目的选中状态，失败条目保留选中
-      setSelectedDocIds((prev) => {
-        const next = new Set(prev);
-        result.deleted.forEach((id) => next.delete(id));
-        return next;
-      });
+      removeDocIdsFromSelection(result.deleted);
 
       onFolderTreeChange();
     } catch (err) {
@@ -758,6 +839,7 @@ export function DocumentLibrary({
       // 成功：从列表中移除
       setAllDocuments((prev) => prev.filter((d) => d.id !== id));
       setDocuments((prev) => prev.filter((d) => d.id !== id));
+      removeDocIdsFromSelection([id]);
       onFolderTreeChange();
       refresh();
     } catch (err) {
@@ -821,6 +903,7 @@ export function DocumentLibrary({
       await deleteDocument(paperId);
       setAllDocuments((prev) => prev.filter((d) => d.id !== paperId));
       setDocuments((prev) => prev.filter((d) => d.id !== paperId));
+      removeDocIdsFromSelection([paperId]);
       onFolderTreeChange();
       refresh();
     } catch (err) {
@@ -837,9 +920,105 @@ export function DocumentLibrary({
     }
   };
 
-  // 拖拽功能
-  const handleDragStart = (docId: string) => {
-    setDraggedDocId(docId);
+  const cleanupDragPreview = () => {
+    if (dragPreviewRef.current) {
+      dragPreviewRef.current.remove();
+      dragPreviewRef.current = null;
+    }
+  };
+
+  const createStackedDragPreview = (
+    sourceElement: HTMLDivElement,
+    layerCount: number
+  ) => {
+    cleanupDragPreview();
+
+    const rect = sourceElement.getBoundingClientRect();
+    const computed = window.getComputedStyle(sourceElement);
+    const stackOffsetX = 10;
+    const stackOffsetY = 8;
+
+    const preview = document.createElement("div");
+    preview.style.position = "fixed";
+    preview.style.left = "-10000px";
+    preview.style.top = "0";
+    preview.style.width = `${rect.width + stackOffsetX * 2}px`;
+    preview.style.height = `${rect.height + stackOffsetY * 2}px`;
+    preview.style.pointerEvents = "none";
+    preview.style.zIndex = "9999";
+    preview.style.background = "transparent";
+
+    const opacityByLayer = [1, 0.7, 0.5];
+
+    for (let index = layerCount - 1; index >= 0; index -= 1) {
+      const layer = index === 0
+        ? (sourceElement.cloneNode(true) as HTMLDivElement)
+        : document.createElement("div");
+
+      layer.style.position = "absolute";
+      layer.style.left = `${index * stackOffsetX}px`;
+      layer.style.top = `${index * stackOffsetY}px`;
+      layer.style.width = `${rect.width}px`;
+      layer.style.height = `${rect.height}px`;
+      layer.style.boxSizing = "border-box";
+      layer.style.pointerEvents = "none";
+      layer.style.opacity = `${opacityByLayer[index] ?? 1}`;
+      layer.style.borderRadius = computed.borderRadius;
+      layer.style.border = computed.border;
+      layer.style.background = computed.backgroundColor;
+      layer.style.boxShadow = computed.boxShadow;
+      layer.style.zIndex = `${layerCount - index}`;
+
+      if (index > 0) {
+        layer.style.overflow = "hidden";
+      } else {
+        layer.style.margin = "0";
+      }
+
+      preview.appendChild(layer);
+    }
+
+    document.body.appendChild(preview);
+    dragPreviewRef.current = preview;
+    return preview;
+  };
+
+  const handleDocumentDragStart = (e: React.DragEvent<HTMLDivElement>, docId: string) => {
+    const draggedIds =
+      selectedDocIds.size > 0 && selectedDocIds.has(docId)
+        ? [
+            docId,
+            ...documents
+              .filter((doc) => selectedDocIds.has(doc.id) && doc.id !== docId)
+              .map((doc) => doc.id),
+          ]
+        : [docId];
+
+    if (!selectedDocIds.has(docId)) {
+      setSelectedDocIds(new Set([docId]));
+      setSelectionAnchorDocId(docId);
+    }
+
+    setActiveDocId(docId);
+    setDraggedDocIds(new Set(draggedIds));
+
+    if (draggedIds.length > 1) {
+      e.dataTransfer.setData("paperIds", JSON.stringify(draggedIds));
+    } else {
+      e.dataTransfer.setData("paperId", docId);
+    }
+
+    e.dataTransfer.effectAllowed = "move";
+
+    if (draggedIds.length > 1) {
+      const preview = createStackedDragPreview(
+        e.currentTarget,
+        Math.min(draggedIds.length, 3)
+      );
+      e.dataTransfer.setDragImage(preview, 36, 24);
+    } else {
+      cleanupDragPreview();
+    }
   };
 
   const handleDragEnter = (e: React.DragEvent, folderId: string) => {
@@ -888,14 +1067,16 @@ export function DocumentLibrary({
         );
       }
       setSelectedDocIds(new Set());
-      setDraggedDocId(null);
+      setActiveDocId(null);
+      setSelectionAnchorDocId(null);
+      setDraggedDocIds(new Set());
       refresh();
       return;
     }
 
-    if (!draggedDocId && !rawPaperId) return;
-    const docId = rawPaperId || draggedDocId;
-    setDraggedDocId(null);
+    if (!rawPaperId) return;
+    const docId = rawPaperId;
+    setDraggedDocIds(new Set());
 
     try {
       await movePaperToFolder(docId, targetFolderId);
@@ -914,6 +1095,9 @@ export function DocumentLibrary({
       } else {
         setDocuments((prev) => prev.filter((d) => d.id !== docId));
       }
+      setSelectedDocIds(new Set());
+      setActiveDocId(null);
+      setSelectionAnchorDocId(null);
       refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : "移动文档失败");
@@ -921,9 +1105,10 @@ export function DocumentLibrary({
   };
 
   const handleDragEnd = () => {
-    setDraggedDocId(null);
+    setDraggedDocIds(new Set());
     setDragOverFolderId(null);
     setDragEnterCount({});
+    cleanupDragPreview();
   };
 
   // 辅助函数：递归更新文件夹树中的节点
@@ -1104,49 +1289,71 @@ export function DocumentLibrary({
               <p>暂无文档，请上传 PDF 开始处理</p>
             </div>
           ) : (
-            <div className="space-y-0">
-              {documents.map((doc, index) => (
+            <div className="space-y-2">
+              {documents.map((doc) => (
                 <div key={doc.id}>
-                  <div
-                    draggable
-                    onDragStart={(e) => {
-                      console.log("selectedDocIds:", selectedDocIds.size, Array.from(selectedDocIds));
-                      if (selectedDocIds.size > 0 && selectedDocIds.has(doc.id)) {
-                        e.dataTransfer.setData("paperIds", JSON.stringify(Array.from(selectedDocIds)));
-                      } else {
-                        e.dataTransfer.setData("paperId", doc.id);
-                      }
-                      e.dataTransfer.effectAllowed = "move";
-                      setDraggedDocId(doc.id);
-                    }}
-                    onDragEnd={handleDragEnd}
-                    className={`py-3 flex items-start justify-between gap-8 ${
-                      draggedDocId === doc.id ? "opacity-50" : ""
-                    }`}
-                  >
-                    <ContextMenu>
-                      <ContextMenuTrigger asChild>
-                        <div className="flex items-center flex-1 min-w-0 cursor-grab active:cursor-grabbing">
-                          <input
-                            type="checkbox"
-                            className="mr-2 cursor-pointer"
-                            checked={selectedDocIds.has(doc.id)}
-                            onChange={() => toggleSelectDoc(doc.id)}
-                            onClick={e => e.stopPropagation()}
-                          />
-                          <h3 className="text-foreground mb-1 text-[16px]">{doc.title}</h3>
-                        </div>
-                      </ContextMenuTrigger>
-                      <ContextMenuContent>
-                        {selectedDocIds.size > 1 && selectedDocIds.has(doc.id) && (
-                          <ContextMenuItem
-                            onClick={handleBatchDelete}
-                            className="text-red-500 focus:text-red-500"
+                  <ContextMenu>
+                    <ContextMenuTrigger asChild>
+                      <div
+                        draggable
+                        onClick={(e) => handleDocumentClick(e, doc.id)}
+                        onDoubleClick={() => handleDocumentDoubleClick(doc.id)}
+                        onContextMenu={() => handleDocumentContextMenu(doc.id)}
+                        onDragStart={(e) => handleDocumentDragStart(e, doc.id)}
+                        onDragEnd={handleDragEnd}
+                        className={`group relative flex items-start justify-between gap-8 rounded-xl border px-4 py-3.5 transition-all duration-150 ${
+                          selectedDocIds.has(doc.id)
+                            ? "border-[#9fb2bf] bg-[#dbe7ee] shadow-[0_8px_18px_rgba(110,134,148,0.16)]"
+                            : "border-black/6 bg-[#fffaf0] shadow-[0_1px_2px_rgba(94,78,52,0.05)] hover:border-black/10 hover:bg-[#faf3e6] hover:shadow-[0_6px_16px_rgba(94,78,52,0.08)]"
+                        } ${draggedDocIds.has(doc.id) ? "opacity-50" : ""}`}
+                      >
+                        <div className="flex items-center flex-1 min-w-0">
+                          <h3
+                            className={`mb-1 truncate text-[16px] select-none ${
+                              selectedDocIds.has(doc.id) ? "text-[#23313a]" : "text-foreground"
+                            }`}
                           >
-                            <Trash2 className="w-4 h-4 mr-2" />
-                            删除选中的 {selectedDocIds.size} 条文献
-                          </ContextMenuItem>
-                        )}
+                            {doc.title}
+                          </h3>
+                        </div>
+
+                        <div className="flex items-center gap-4 flex-shrink-0">
+                          <span
+                            className={`text-sm whitespace-nowrap ${
+                              selectedDocIds.has(doc.id) ? "text-[#51646f]" : "text-muted-foreground"
+                            }`}
+                          >
+                            {doc.addedDate}
+                          </span>
+                          <div className="flex items-center gap-2 whitespace-nowrap">
+                            <span
+                              className={`text-sm ${
+                                selectedDocIds.has(doc.id) ? "text-[#51646f]" : "text-muted-foreground"
+                              }`}
+                            >
+                              <StatusText status={doc.status} />
+                            </span>
+                            <div className="w-5 flex items-center justify-center">
+                              <StatusIcon
+                                status={doc.status}
+                                onRetry={() => handleRetry(doc.id)}
+                                onRetryDelete={() => handleRetryDelete(doc.id)}
+                              />
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </ContextMenuTrigger>
+                    <ContextMenuContent>
+                      {selectedDocIds.size > 1 && selectedDocIds.has(doc.id) ? (
+                        <ContextMenuItem
+                          onClick={handleBatchDelete}
+                          className="text-red-500 focus:text-red-500"
+                        >
+                          <Trash2 className="w-4 h-4 mr-2" />
+                          删除选中的 {selectedDocIds.size} 篇文献
+                        </ContextMenuItem>
+                      ) : (
                         <ContextMenuItem
                           onClick={() => {
                             if (deletingIds.has(doc.id)) return;
@@ -1157,26 +1364,9 @@ export function DocumentLibrary({
                           <Trash2 className="w-4 h-4 mr-2" />
                           删除文献
                         </ContextMenuItem>
-                      </ContextMenuContent>
-                    </ContextMenu>
-
-                    <div className="flex items-center gap-4 flex-shrink-0">
-                      <span className="text-sm text-muted-foreground whitespace-nowrap">
-                        {doc.addedDate}
-                      </span>
-                      <div className="flex items-center gap-2 whitespace-nowrap">
-                        <span className="text-sm text-muted-foreground">
-                          <StatusText status={doc.status} />
-                        </span>
-                        <div className="w-5 flex items-center justify-center">
-                          <StatusIcon status={doc.status} onRetry={() => handleRetry(doc.id)} onRetryDelete={() => handleRetryDelete(doc.id)} />
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                  {index < documents.length - 1 && (
-                    <div className="h-px bg-divider opacity-40 mx-4" />
-                  )}
+                      )}
+                    </ContextMenuContent>
+                  </ContextMenu>
                 </div>
               ))}
             </div>

@@ -1,13 +1,14 @@
-﻿import { useState, useEffect } from 'react';
+﻿import { useState, useEffect, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import ReactMarkdown from 'react-markdown';
 import { PanelLeftClose, PanelLeftOpen, Search, History, Filter } from 'lucide-react';
 import {
   fetchOpinionHistory,
-  fetchRetrieve,
   saveOpinionHistory,
+  streamRetrieve,
   type OpinionHistoryItem,
   type RetrievedDocument,
+  type Source,
 } from '../api';
 import {
   Select,
@@ -26,12 +27,18 @@ export function OpinionSearch() {
   const [searchQuery, setSearchQuery] = useState("");
   const [hasSearched, setHasSearched] = useState(false);
   const [results, setResults] = useState<RetrievedDocument[]>([]);
+  const [visibleResults, setVisibleResults] = useState<RetrievedDocument[]>([]);
   const [analysis, setAnalysis] = useState<string | null>(null);
-  const [analysisSources, setAnalysisSources] = useState<Record<string, unknown>[] | null>(null);
+  const [analysisSources, setAnalysisSources] = useState<Source[] | null>(null);
+  const [warning, setWarning] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [topK, setTopK] = useState<number>(5);
   const [history, setHistory] = useState<HistoryItem[]>([]);
+  const revealTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const activeSearchIdRef = useRef(0);
 
   useEffect(() => {
     fetchOpinionHistory()
@@ -59,38 +66,160 @@ export function OpinionSearch() {
     setHistory(items);
   };
 
+  const clearRevealTimers = () => {
+    revealTimersRef.current.forEach((timer) => clearTimeout(timer));
+    revealTimersRef.current = [];
+  };
+
+  const cancelActiveStream = () => {
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    activeSearchIdRef.current += 1;
+  };
+
+  const revealAllResults = (nextResults?: RetrievedDocument[]) => {
+    clearRevealTimers();
+    setVisibleResults(nextResults ?? results);
+  };
+
+  const scheduleResultReveal = (nextResults: RetrievedDocument[], searchId: number) => {
+    clearRevealTimers();
+    if (nextResults.length === 0) {
+      setVisibleResults([]);
+      return;
+    }
+    setVisibleResults(nextResults.slice(0, 1));
+    nextResults.slice(1).forEach((_, index) => {
+      const timer = setTimeout(() => {
+        if (activeSearchIdRef.current !== searchId) return;
+        setVisibleResults(nextResults.slice(0, index + 2));
+      }, (index + 1) * 200);
+      revealTimersRef.current.push(timer);
+    });
+  };
+
+  useEffect(() => {
+    return () => {
+      clearRevealTimers();
+      streamAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleSearch = async () => {
     if (!searchQuery.trim()) return;
-    setIsLoading(true);
-    setError(null);
-    setIsInputCollapsed(true);
-    try {
-      const { results: retrievedResults, analysis, analysis_sources } = await fetchRetrieve(
-        searchQuery, topK, selectedScope.length > 0 ? selectedScope : undefined
-      );
-      setResults(retrievedResults);
-      setAnalysis(analysis);
-      setAnalysisSources(analysis_sources);
-      setHasSearched(true);
+    cancelActiveStream();
+    clearRevealTimers();
 
-      // 保存完整快照（query + results + analysis + topK + timestamp）
-      const newItem: HistoryItem = {
-        id: crypto.randomUUID(),
-        query: searchQuery.trim(),
-        results: retrievedResults,
-        analysis,
-        analysis_sources,
-        topK,
-        timestamp: Date.now(),
+    const searchId = activeSearchIdRef.current;
+    const controller = new AbortController();
+    streamAbortRef.current = controller;
+    const finalQuery = searchQuery.trim();
+
+    setIsLoading(true);
+    setIsStreaming(true);
+    setError(null);
+    setWarning(null);
+    setResults([]);
+    setVisibleResults([]);
+    setAnalysis(null);
+    setAnalysisSources(null);
+    setHasSearched(true);
+    setIsInputCollapsed(true);
+
+    let retrievedResults: RetrievedDocument[] = [];
+    let finalAnalysis: string | null = null;
+    let finalSources: Source[] | null = null;
+    let doneReceived = false;
+
+    try {
+      const appendAnalysisNotice = (message: string) => {
+        finalAnalysis = finalAnalysis
+          ? `${finalAnalysis}\n\n> 系统提示：${message}`
+          : `> 系统提示：${message}`;
+        setAnalysis(finalAnalysis);
       };
-      const deduped = [newItem, ...history.filter((h: HistoryItem) => h.query !== newItem.query)].slice(0, 30);
-      await persistHistory(deduped);
-      setCurrentHistoryId(newItem.id);
+
+      await streamRetrieve(
+        finalQuery,
+        topK,
+        selectedScope.length > 0 ? selectedScope : [],
+        {
+          signal: controller.signal,
+          onEvent: (event) => {
+            if (activeSearchIdRef.current !== searchId) return;
+
+            if (event.type === "retrieval") {
+              retrievedResults = event.results ?? [];
+              setResults(retrievedResults);
+              scheduleResultReveal(retrievedResults, searchId);
+              return;
+            }
+            if (event.type === "warning") {
+              setWarning(event.message);
+              return;
+            }
+            if (event.type === "content_delta") {
+              finalAnalysis = `${finalAnalysis ?? ""}${event.delta}`;
+              setAnalysis(finalAnalysis);
+              return;
+            }
+            if (event.type === "sources") {
+              finalSources = event.sources ?? [];
+              setAnalysisSources(finalSources);
+              return;
+            }
+            if (event.type === "error") {
+              appendAnalysisNotice(event.message);
+              return;
+            }
+            if (event.type === "done") {
+              doneReceived = true;
+            }
+          },
+        }
+      );
+
+      if (activeSearchIdRef.current !== searchId) return;
+
+      revealAllResults(retrievedResults);
+
+      if (doneReceived) {
+        const newItem: HistoryItem = {
+          id: crypto.randomUUID(),
+          query: finalQuery,
+          results: retrievedResults,
+          analysis: finalAnalysis,
+          analysis_sources: finalSources,
+          topK,
+          timestamp: Date.now(),
+        };
+        const deduped = [newItem, ...history.filter((h: HistoryItem) => h.query !== newItem.query)].slice(0, 30);
+        await persistHistory(deduped);
+        setCurrentHistoryId(newItem.id);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "检索失败，请重试");
-      setHasSearched(true);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        return;
+      }
+
+      const message = err instanceof Error ? err.message : "检索失败，请重试";
+      if (finalAnalysis || retrievedResults.length > 0) {
+        setWarning((prev) => prev ?? message);
+        finalAnalysis = finalAnalysis
+          ? `${finalAnalysis}\n\n> 系统提示：${message}`
+          : `> 系统提示：${message}`;
+        setAnalysis(finalAnalysis);
+      } else {
+        setError(message);
+      }
     } finally {
-      setIsLoading(false);
+      if (streamAbortRef.current === controller) {
+        streamAbortRef.current = null;
+      }
+      if (activeSearchIdRef.current === searchId) {
+        setIsLoading(false);
+        setIsStreaming(false);
+      }
     }
   };
 
@@ -103,10 +232,16 @@ export function OpinionSearch() {
 
   /** 点击历史记录：同时恢复 query、results、analysis、topK */
   const handleHistoryClick = (item: HistoryItem) => {
+    cancelActiveStream();
+    clearRevealTimers();
     setSearchQuery(item.query);
     setResults(item.results);
+    setVisibleResults(item.results);
     setAnalysis(item.analysis ?? null);
     setAnalysisSources(item.analysis_sources ?? null);
+    setWarning(null);
+    setIsStreaming(false);
+    setIsLoading(false);
     setTopK(item.topK);
     setCurrentHistoryId(item.id);
     setHasSearched(true);
@@ -132,6 +267,8 @@ export function OpinionSearch() {
 
   /** 新建检索：保存当前状态（如有），然后重置工作区 */
   const handleNewSearch = async () => {
+    cancelActiveStream();
+    clearRevealTimers();
     const hasContent = searchQuery.trim() || results.length > 0;
     if (hasContent) {
       const newItem: HistoryItem = {
@@ -149,8 +286,12 @@ export function OpinionSearch() {
     }
     setSearchQuery("");
     setResults([]);
+    setVisibleResults([]);
     setAnalysis(null);
     setAnalysisSources(null);
+    setWarning(null);
+    setIsLoading(false);
+    setIsStreaming(false);
     setCurrentHistoryId(null);
     setHasSearched(false);
     setError(null);
@@ -237,9 +378,9 @@ export function OpinionSearch() {
             height: isInputCollapsed ? '56px' : '35%',
           }}
           transition={{ duration: 0.3, ease: 'easeInOut' }}
-          className="flex items-center justify-center border-b border-gray-200/40 relative bg-[#fefdf6] shrink-0 overflow-hidden px-8"
+          className="flex items-center justify-center border-b border-gray-200/40 relative bg-[#fefdf6] shrink-0 overflow-hidden px-4 sm:px-6 lg:px-8"
         >
-          <div className="w-full max-w-3xl relative flex flex-col justify-center h-full">
+          <div className="w-[min(88%,96rem)] max-w-none relative flex flex-col justify-center h-full">
             {/* 单个 textarea，高度动态变化 */}
             <textarea
               value={searchQuery}
@@ -317,9 +458,19 @@ export function OpinionSearch() {
         {/* 底部结果区 - 点击收起输入区 */}
         <div
           className="flex-1 overflow-y-auto bg-[#fefdf6] pb-20"
-          onClick={() => setIsInputCollapsed(true)}
+          onClick={() => {
+            setIsInputCollapsed(true);
+            if (results.length > visibleResults.length) {
+              revealAllResults();
+            }
+          }}
+          onWheel={() => {
+            if (results.length > visibleResults.length) {
+              revealAllResults();
+            }
+          }}
         >
-          <div className="max-w-4xl mx-auto px-10 pt-4">
+          <div className="w-[min(88%,110rem)] max-w-none mx-auto px-4 sm:px-6 lg:px-8 pt-4">
             {!hasSearched ? (
               <div className="flex items-center justify-center h-full min-h-[300px] text-gray-300 text-sm tracking-wide">
                 <span className="opacity-100">
@@ -337,16 +488,48 @@ export function OpinionSearch() {
                 transition={{ duration: 0.4 }}
                 className="flex flex-col"
               >
-                {/* LLM 观点分析卡片 */}
-                {analysis && !isLoading && (
-                  <div className="mb-6 p-5 bg-gray-50/80 border border-gray-200/60 rounded-xl font-semibold">
-                    <ReactMarkdown>{analysis}</ReactMarkdown>
+                {warning && (
+                  <div className="mb-4 px-4 py-3 bg-amber-50/80 border border-amber-200/70 rounded-xl text-[13px] text-amber-800 leading-relaxed">
+                    {warning}
                   </div>
                 )}
 
-                {(results as RetrievedDocument[]).slice(0, topK).map((result: RetrievedDocument, idx: number, arr: RetrievedDocument[]) => (
-                  <div
+                {/* LLM 观点分析卡片 */}
+                {(analysis || isStreaming) && (
+                  <div className="mb-6 p-5 bg-gray-50/80 border border-gray-200/60 rounded-xl font-semibold">
+                    {analysis ? (
+                      <ReactMarkdown>{analysis}</ReactMarkdown>
+                    ) : (
+                      <div className="text-sm text-gray-400 tracking-wide">正在分析中...</div>
+                    )}
+                  </div>
+                )}
+
+                {!!analysisSources?.length && (
+                  <div className="mb-6 p-4 bg-white/80 border border-gray-200/60 rounded-xl">
+                    <div className="text-[12px] text-gray-400 uppercase tracking-[0.2em] mb-3">
+                      参考片段
+                    </div>
+                    <div className="space-y-3">
+                      {analysisSources.map((source: Source, index: number) => (
+                        <div key={`${source.file}-${source.path}-${index}`} className="border-l-2 border-gray-200 pl-4">
+                          <div className="text-[13px] text-gray-700 font-medium">
+                            {source.file}
+                            {source.path ? <span className="text-gray-400 ml-2">· {source.path}</span> : null}
+                          </div>
+                          <p className="text-[13px] text-gray-500 leading-relaxed mt-1">{source.excerpt}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {visibleResults.map((result: RetrievedDocument, idx: number, arr: RetrievedDocument[]) => (
+                  <motion.div
                     key={`${result.id}-${idx}`}
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.25, ease: 'easeOut' }}
                     className={`py-8 relative group ${idx !== arr.length - 1 ? 'border-b border-gray-200/40' : ''}`}
                   >
                     {/* 元数据行 */}
@@ -358,7 +541,7 @@ export function OpinionSearch() {
                     <p className="text-gray-700 text-[15px] leading-[1.8] tracking-[0.015em] font-light">
                       {result.text}
                     </p>
-                  </div>
+                  </motion.div>
                 ))}
               </motion.div>
             )}
